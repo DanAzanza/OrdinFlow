@@ -32,6 +32,7 @@ if (typeof window !== "undefined") {
     globalThis.IntersectionObserver = class IntersectionObserver {
       readonly root = null;
       readonly rootMargin = "";
+      readonly scrollMargin = "";
       readonly thresholds = [];
       observe() {}
       unobserve() {}
