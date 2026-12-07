@@ -21,8 +21,8 @@
 ### ✅ Completed
 | Item | Status | Details |
 |------|--------|---------|
-| Dependency Attribution | ✅ `THIRD_PARTY_LICENSES.md` | All 15 components documented with version & purpose |
-| Individual License Texts | ✅ `licenses/` directory | Contains all 9 corresponding license text files |
+| Dependency Attribution | ✅ `THIRD_PARTY_LICENSES.md` | All backend, AI, and bundled frontend components documented |
+| Individual License Texts | ✅ `licenses/` directory | Contains all backend licenses (`AGPLv3`, `Apache 2.0`, `MIT`, `BSD-3`, `HPND`, `Tongyi`) plus `ISC_LICENSE.txt` and auto-generated `FRONTEND_THIRD_PARTY_NOTICES.txt` |
 | AGPL-3.0 Compatibility | ✅ 100% Compatible | Project AGPLv3 license matches PyMuPDF requirements |
 | Model Usage Restrictions | ✅ Compliant | Qwen-VL model terms respected (non-competing usage) |
 
@@ -44,7 +44,7 @@
 | Layer | Status |
 |-------|--------|
 | **Core License (OrdinFlow)** | ✅ Fully open-sourced under GNU AGPLv3 |
-| **Third-Party Dependencies** | ✅ All licenses (Apache 2.0, MIT, BSD-3, AGPLv3, HPND) documented & attached |
+| **Third-Party Dependencies** | ✅ All runtime licenses (`AGPLv3`, `Apache 2.0`, `MIT`, `BSD-3`, `HPND`, `ISC`, `0BSD`) documented & attached |
 | **Patent & IP Risk** | ✅ Minimal for non-commercial open-source distribution |
 
 > **Notice:** This repository is published as free and open-source software under GNU AGPLv3. Third parties using this software commercially are responsible for their own regulatory and legal compliance.

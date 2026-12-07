@@ -101,6 +101,10 @@ def check_manifest(bundle_dir: Path) -> bool:
         "templates/index.html",
         "static/app/assets/ordinflow.js",
         "static/app/assets/ordinflow.css",
+        "licenses/ISC_LICENSE.txt",
+        "licenses/FRONTEND_THIRD_PARTY_NOTICES.txt",
+        "docs/legal/PRIVACY_POLICY.md",
+        "docs/legal/COMPLIANCE_CHECKLIST.md",
         "models/.gitkeep",
     ]
 

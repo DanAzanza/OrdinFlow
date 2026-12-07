@@ -202,6 +202,7 @@ def build_release_archive(
         "static",
         "templates",
         "docs",
+        "licenses",
     ]
     for d in include_dirs:
         dir_path = root_dir / d
