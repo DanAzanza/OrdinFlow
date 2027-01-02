@@ -640,6 +640,35 @@ def get_user_desktop_dir() -> str:
     return os.path.expanduser("~/Desktop")
 
 
+def _get_effective_allowed_roots(
+    allowed_roots: list[str | Path] | None = None,
+    allow_desktop: bool = False,
+) -> list[str | Path]:
+    if allowed_roots is not None:
+        return [r for r in allowed_roots if r]
+    import tempfile
+
+    roots: list[str | Path] = [tempfile.gettempdir()]
+    try:
+        from core.state import DashboardState
+
+        if DashboardState.config:
+            if DashboardState.config.watch_dir:
+                roots.append(DashboardState.config.watch_dir)
+            if DashboardState.config.target_base_dir:
+                roots.append(DashboardState.config.target_base_dir)
+            bdir = DashboardState.config.base_dir
+            if bdir and bdir != "." and os.path.isabs(bdir):
+                roots.append(bdir)
+    except (ImportError, AttributeError):
+        pass
+    if allow_desktop:
+        dt = get_user_desktop_dir()
+        if dt:
+            roots.append(dt)
+    return [r for r in roots if r]
+
+
 def is_within_allowed_roots(
     path: str | Path,
     allowed_roots: list[str | Path] | None = None,
@@ -648,30 +677,42 @@ def is_within_allowed_roots(
     """Verifies that path is within any of the allowed application roots, tempdir, or optionally user desktop."""
     if not path:
         return False
-    if allowed_roots is None:
-        import tempfile
+    roots = _get_effective_allowed_roots(allowed_roots, allow_desktop)
+    return any(is_within_base(path, r) for r in roots)
 
-        roots: list[str | Path] = [tempfile.gettempdir()]
+
+def resolve_confined_path(
+    path: str | Path,
+    allowed_roots: list[str | Path] | None = None,
+    *,
+    allow_desktop: bool = False,
+    reject_symlink: bool = False,
+) -> Path | None:
+    """Sanitizes, normalizes, and confines `path` strictly within allowed roots before FS access."""
+    is_safe, clean_path = sanitize_safe_path(str(path or ""))
+    if not is_safe or not clean_path.strip():
+        return None
+    norm_target = os.path.normpath(os.path.abspath(clean_path))
+    for root in _get_effective_allowed_roots(allowed_roots, allow_desktop):
         try:
-            from core.state import DashboardState
-
-            if DashboardState.config:
-                if DashboardState.config.watch_dir:
-                    roots.append(DashboardState.config.watch_dir)
-                if DashboardState.config.target_base_dir:
-                    roots.append(DashboardState.config.target_base_dir)
-                bdir = DashboardState.config.base_dir
-                if bdir and bdir != "." and os.path.isabs(bdir):
-                    roots.append(bdir)
-        except (ImportError, AttributeError):
-            pass
-        if allow_desktop:
-            dt = get_user_desktop_dir()
-            if dt:
-                roots.append(dt)
-        allowed_roots = roots
-
-    return any(is_within_base(path, r) for r in allowed_roots if r)
+            real_root = os.path.normpath(os.path.realpath(str(root)))
+            if not is_within_base(norm_target, real_root):
+                continue
+            rel = os.path.relpath(norm_target, real_root)
+            if rel.startswith("..") or os.path.isabs(rel):
+                continue
+            rebuilt = os.path.normpath(os.path.join(real_root, rel))
+            prefix = real_root if real_root.endswith(os.sep) else real_root + os.sep
+            if rebuilt != real_root and not rebuilt.startswith(prefix):
+                continue
+            if reject_symlink and os.path.islink(rebuilt):
+                return None
+            final_real = os.path.normpath(os.path.realpath(rebuilt))
+            if final_real == real_root or final_real.startswith(prefix):
+                return Path(final_real)
+        except (ValueError, TypeError, OSError):
+            continue
+    return None
 
 
 def safe_join_path(base_dir: str | Path, *subpaths: str) -> str | None:

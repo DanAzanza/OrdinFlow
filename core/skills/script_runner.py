@@ -22,7 +22,7 @@ from typing import Any
 from core.case_metadata import CASE_META_FILENAME
 from core.skills.exceptions import SkillActionError
 from core.skills.models import TaskProgress
-from core.utils import is_within_allowed_roots, is_within_base, sanitize_safe_path
+from core.utils import is_within_allowed_roots, is_within_base, resolve_confined_path, sanitize_safe_path
 
 logger = logging.getLogger(__name__)
 
@@ -48,18 +48,21 @@ def _resolve_case_meta_path(context: Mapping[str, Any]) -> Path | None:
         candidates.append(str(Path(raw_doc.strip()).parent))
 
     for raw_dir in candidates:
-        is_safe, clean_dir = sanitize_safe_path(raw_dir)
-        if not is_safe or not clean_dir or not is_within_allowed_roots(clean_dir):
+        folder_p = resolve_confined_path(raw_dir)
+        if folder_p is None:
             continue
-        folder_p = Path(clean_dir).resolve()
-        meta_path = folder_p / CASE_META_FILENAME
+        base_str = str(folder_p)
+        prefix = base_str if base_str.endswith(os.sep) else base_str + os.sep
+        meta_str = os.path.normpath(os.path.join(base_str, CASE_META_FILENAME))
+        if not meta_str.startswith(prefix):
+            continue
         try:
-            if meta_path.is_symlink() or not meta_path.is_file():
+            if os.path.islink(meta_str) or not os.path.isfile(meta_str):
                 continue
-            resolved_meta = meta_path.resolve()
-            if not is_within_base(resolved_meta, folder_p) or not is_within_allowed_roots(resolved_meta):
+            real_meta = os.path.normpath(os.path.realpath(meta_str))
+            if not real_meta.startswith(prefix) or not is_within_base(real_meta, base_str):
                 continue
-            return resolved_meta
+            return Path(real_meta)
         except OSError:
             continue
     return None

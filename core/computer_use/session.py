@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import sys
 import time
 from collections.abc import Callable, Mapping
-from pathlib import Path
 from typing import Any
 
 from core.computer_use.capture import ScreenSession, capture_window
@@ -33,7 +33,7 @@ from core.computer_use.window import (
 from core.utils import (
     RESERVED_WIN_NAMES,
     is_sensitive_credential_text,
-    is_within_allowed_roots,
+    resolve_confined_path,
     sanitize_safe_path,
 )
 
@@ -69,29 +69,34 @@ def validate_target_file_path(
     is_safe, clean_path = sanitize_safe_path(file_path)
     if not is_safe or not clean_path.strip():
         return False, "", f"Path failed security sanitization: {file_path!r}"
-    try:
-        resolved = Path(clean_path).resolve()
-    except Exception as e:
-        return False, "", f"Path resolution failed: {e}"
-
-    if resolved.stem.upper() in RESERVED_WIN_NAMES:
-        return False, "", f"Target filename {resolved.name!r} is a reserved Windows device name."
 
     if must_exist:
-        if not is_within_allowed_roots(resolved, allow_desktop=allow_desktop):
-            return False, "", f"Target file is outside allowed roots: {resolved}"
+        resolved = resolve_confined_path(clean_path, allow_desktop=allow_desktop)
+        if resolved is None:
+            return False, "", f"Target file is outside allowed roots: {clean_path}"
+        if resolved.stem.upper() in RESERVED_WIN_NAMES:
+            return False, "", f"Target filename {resolved.name!r} is a reserved Windows device name."
         if not resolved.is_file():
             return False, "", f"Target file does not exist on disk: {resolved}"
         return True, str(resolved), None
 
-    parent = resolved.parent
-    if not is_within_allowed_roots(parent, allow_desktop=allow_desktop):
-        return False, "", f"Target directory is outside allowed roots: {parent}"
+    abs_clean = os.path.normpath(os.path.abspath(clean_path))
+    fname = os.path.basename(abs_clean)
+    if not fname or fname in (".", "..") or os.path.splitext(fname)[0].upper() in RESERVED_WIN_NAMES:
+        return False, "", f"Target filename {fname!r} is invalid or a reserved Windows device name."
+    parent = resolve_confined_path(os.path.dirname(abs_clean), allow_desktop=allow_desktop)
+    if parent is None:
+        return False, "", f"Target directory is outside allowed roots: {os.path.dirname(abs_clean)}"
+    parent_str = str(parent)
+    prefix = parent_str if parent_str.endswith(os.sep) else parent_str + os.sep
+    target_str = os.path.normpath(os.path.join(parent_str, fname))
+    if not target_str.startswith(prefix):
+        return False, "", f"Target file escaped allowed directory: {fname!r}"
     try:
         parent.mkdir(parents=True, exist_ok=True)
     except OSError as e:
         return False, "", f"Could not create target directory {parent}: {e}"
-    return True, str(resolved), None
+    return True, target_str, None
 
 
 def substitute_locator(

@@ -406,23 +406,36 @@ def ensure_window_ready(
     return False
 
 
+_SAFE_EXE_NAME_RE = re.compile(r"^[A-Za-z0-9 ._()-]+$")
+
+
 def _launch_validated_executable(exe_path: str) -> bool:
     logger.info("[Window] Launching executable: '%s'", os.path.basename(str(exe_path)))
     try:
         exe_str = str(exe_path).strip("\"'")
+        if exe_str.startswith(("\\\\", "//")):
+            logger.warning("[Window] Rejected UNC network executable path: %r", exe_str)
+            return False
         is_safe, clean_exe = sanitize_safe_path(exe_str)
         if not is_safe or not clean_exe:
             logger.warning("[Window] Rejected unsafe executable path: %r", exe_str)
             return False
         base_name = os.path.basename(clean_exe)
+        if not base_name or not _SAFE_EXE_NAME_RE.fullmatch(base_name):
+            logger.warning("[Window] Rejected executable name with unsafe characters: %r", base_name)
+            return False
         ext = os.path.splitext(base_name)[1].lower()
         if sys.platform == "win32" and ext not in (".exe", ".com", ""):
             logger.warning("[Window] Non-executable file type rejected: %r", base_name)
             return False
-        candidate = Path(clean_exe).resolve()
-        resolved_bin = str(candidate) if candidate.is_file() else shutil.which(base_name)
-        if resolved_bin and Path(resolved_bin).is_file():
-            subprocess.Popen([resolved_bin], shell=False)
+        norm_clean = os.path.normpath(os.path.abspath(clean_exe))
+        if os.path.islink(norm_clean):
+            logger.warning("[Window] Rejected symlinked executable path: %r", base_name)
+            return False
+        real_candidate = os.path.normpath(os.path.realpath(norm_clean))
+        resolved_bin = real_candidate if os.path.isfile(real_candidate) else shutil.which(base_name)
+        if resolved_bin and not os.path.islink(resolved_bin) and os.path.isfile(resolved_bin):
+            subprocess.Popen([os.path.normpath(os.path.realpath(resolved_bin))], shell=False)
             return True
         logger.warning("[Window] Could not resolve executable binary for: %r", base_name)
         return False

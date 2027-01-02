@@ -12,7 +12,7 @@ import urllib.parse
 from collections.abc import Sequence
 from pathlib import Path
 
-from core.utils import RESERVED_WIN_NAMES, is_within_allowed_roots, is_within_base, safe_join_path, sanitize_safe_path
+from core.utils import RESERVED_WIN_NAMES, is_within_base, resolve_confined_path, safe_join_path
 from core.web_use.models import DEFAULT_FORBIDDEN_SUBMIT_TERMS, WebSecurityError
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -186,20 +186,16 @@ def validate_upload_files(
         raw_str = str(raw_item or "").strip()
         if not raw_str:
             raise WebSecurityError("Upload file path must not be empty.")
-        is_safe, clean_path = sanitize_safe_path(raw_str)
-        if not is_safe or not clean_path:
-            raise WebSecurityError(f"Upload file path failed security sanitization: {raw_str!r}")
-
-        candidate = Path(clean_path)
-        if candidate.is_symlink():
-            raise WebSecurityError(f"Refusing to upload symlinked file: {raw_str!r}")
-        try:
-            resolved = candidate.resolve(strict=True)
-        except OSError as e:
-            raise WebSecurityError(f"Upload file does not exist or cannot be resolved: {raw_str!r}") from e
-
-        if not resolved.is_file():
-            raise WebSecurityError(f"Upload target is not a regular file: {resolved}")
+        resolved = resolve_confined_path(
+            raw_str,
+            allowed_roots=roots_list,
+            allow_desktop=False,
+            reject_symlink=True,
+        )
+        if resolved is None:
+            raise WebSecurityError(f"Upload file rejected (unsafe, symlink, or outside allowed roots): {raw_str!r}")
+        if not resolved.exists() or not resolved.is_file():
+            raise WebSecurityError(f"Upload target does not exist or is not a regular file: {resolved}")
         if resolved.stem.upper() in RESERVED_WIN_NAMES:
             raise WebSecurityError(f"Upload filename is a reserved Windows device name: {resolved.name!r}")
 
@@ -210,9 +206,6 @@ def validate_upload_files(
             or lower_name.endswith(".meta")
         ):
             raise WebSecurityError(f"Refusing to upload internal metadata sidecar: {resolved.name!r}")
-
-        if not is_within_allowed_roots(resolved, allowed_roots=roots_list, allow_desktop=False):
-            raise WebSecurityError(f"Upload file is outside allowed roots: {resolved}")
 
         resolved_str = str(resolved)
         if resolved_str not in seen:

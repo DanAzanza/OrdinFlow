@@ -30,7 +30,7 @@ from core.case_metadata_fields import (
     sanitize_extracted_fields,
     union_skills,
 )
-from core.utils import is_within_allowed_roots, is_within_base, sanitize_safe_path
+from core.utils import is_within_base, resolve_confined_path
 
 logger = logging.getLogger(__name__)
 
@@ -121,20 +121,22 @@ def _validate_case_dir(
     raw = str(folder_path or "").strip()
     if not raw:
         return None
-    is_safe, clean_path = sanitize_safe_path(raw)
-    if not is_safe or not clean_path:
-        return None
     roots_list = list(allowed_roots) if allowed_roots is not None else None
-    if not is_within_allowed_roots(clean_path, allowed_roots=roots_list):
+    resolved = resolve_confined_path(raw, allowed_roots=roots_list)
+    if resolved is None:
         return None
 
-    resolved = Path(clean_path).resolve()
-    case_path = resolved / CASE_META_FILENAME
+    base_str = str(resolved)
+    prefix = base_str if base_str.endswith(os.sep) else base_str + os.sep
+    case_str = os.path.normpath(os.path.join(base_str, CASE_META_FILENAME))
+    if not case_str.startswith(prefix):
+        return None
     try:
-        if case_path.is_symlink():
+        if os.path.islink(case_str):
             logger.warning("[CaseMeta] Rejected symlinked case metadata file in %s", resolved)
             return None
-        if not is_within_base(case_path.resolve(), resolved):
+        real_case = os.path.normpath(os.path.realpath(case_str))
+        if not real_case.startswith(prefix) or not is_within_base(real_case, base_str):
             logger.warning("[CaseMeta] Rejected out-of-bounds case metadata path in %s", resolved)
             return None
     except OSError:
