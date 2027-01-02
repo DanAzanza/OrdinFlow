@@ -692,7 +692,18 @@ def resolve_confined_path(
     is_safe, clean_path = sanitize_safe_path(str(path or ""))
     if not is_safe or not clean_path.strip():
         return None
-    norm_target = os.path.normpath(os.path.abspath(clean_path))
+    norm_abs = os.path.normpath(os.path.abspath(clean_path))
+    if reject_symlink:
+        parent_dir = os.path.dirname(norm_abs)
+        leaf = os.path.basename(norm_abs)
+        parent_real = os.path.normpath(os.path.realpath(parent_dir)) if parent_dir else ""
+        norm_target = (
+            os.path.normpath(os.path.join(parent_real, leaf))
+            if (parent_real and leaf)
+            else os.path.normpath(os.path.realpath(norm_abs))
+        )
+    else:
+        norm_target = os.path.normpath(os.path.realpath(norm_abs))
     for root in _get_effective_allowed_roots(allowed_roots, allow_desktop):
         try:
             real_root = os.path.normpath(os.path.realpath(str(root)))

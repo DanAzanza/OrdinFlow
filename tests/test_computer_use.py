@@ -813,3 +813,40 @@ def test_compute_frame_diff_pure_numpy_fallback_without_cv2() -> None:
         assert diff.merged_rect is not None
         assert diff.merged_rect.width % 28 == 0
         assert diff.merged_rect.height % 28 == 0
+
+
+def test_resolve_confined_path_handles_windows_83_short_path_and_leaf_symlink(tmp_path: Path) -> None:
+    import os
+
+    from core.utils import resolve_confined_path
+
+    # Simulate Windows 8.3 short path (`RUNNER~1`) vs canonical long path (`runneradmin`)
+    long_root = tmp_path / "runneradmin" / "Temp"
+    long_root.mkdir(parents=True)
+    target = long_root / "doc.pdf"
+    target.write_bytes(b"%PDF-1.4")
+    short_target = str(tmp_path / "RUNNER~1" / "Temp" / "doc.pdf")
+    short_parent = str(tmp_path / "RUNNER~1" / "Temp")
+    real_realpath = os.path.realpath
+
+    def _expand_83(p: str | os.PathLike[str], strict: bool = False) -> str:
+        s = str(p)
+        if s == short_target:
+            return str(target)
+        if s == short_parent:
+            return str(long_root)
+        return real_realpath(p, strict=strict)
+
+    with patch("core.utils.os.path.realpath", side_effect=_expand_83):
+        resolved = resolve_confined_path(short_target, allowed_roots=[long_root])
+        assert resolved == target.resolve()
+
+        resolved_no_sym = resolve_confined_path(short_target, allowed_roots=[long_root], reject_symlink=True)
+        assert resolved_no_sym == target.resolve()
+
+    # Leaf symlink must still be rejected when reject_symlink=True
+    with (
+        patch("core.utils.os.path.realpath", side_effect=_expand_83),
+        patch("core.utils.os.path.islink", return_value=True),
+    ):
+        assert resolve_confined_path(short_target, allowed_roots=[long_root], reject_symlink=True) is None
