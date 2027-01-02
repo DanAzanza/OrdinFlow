@@ -1,4 +1,4 @@
-from core.skill_recorder import SkillRecorder
+from core.computer_use.recorder import SkillRecorder
 
 
 def test_skill_recorder_singleton_and_status():
@@ -62,7 +62,7 @@ def test_skill_recorder_event_handling():
     assert recorder._keyboard_buffer == ["a"]
 
     # 2. Simulate mouse click (left button)
-    from core.skill_recorder import mouse
+    from core.computer_use.recorder import mouse
 
     btn = mouse.Button.left if mouse else "left"
     recorder._on_mouse_click(100, 200, btn, True)
@@ -82,7 +82,7 @@ def test_skill_recorder_hotkey_recording_and_modifiers():
     recorder._active_modifiers = set()
     recorder._active_hotkey_keys = set()
 
-    from core.skill_recorder import keyboard
+    from core.computer_use.recorder import keyboard
 
     # 1. Press Ctrl modifier
     ctrl_key = getattr(keyboard.Key, "ctrl_l", keyboard.Key.ctrl) if keyboard else "ctrl_l"

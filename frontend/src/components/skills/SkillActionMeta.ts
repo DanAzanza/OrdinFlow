@@ -9,12 +9,15 @@ import {
   Eye,
   FileInput,
   GitBranch,
+  Globe,
   Hourglass,
   Keyboard,
+  ListFilter,
   MousePointerClick,
   Repeat,
   SearchCheck,
   Terminal,
+  Upload,
   Zap,
 } from "lucide-react";
 import type { SkillAction } from "@/types/api";
@@ -75,6 +78,24 @@ export function getActionStyleMeta(actionType: string | undefined): ActionStyleM
         label: "Wait For Element",
         icon: Hourglass,
         badgeClass: "border-amber-500/30 bg-amber-500/12 text-amber-300",
+      };
+    case "WAIT_FOR_CHANGE":
+      return {
+        label: "Wait For Change",
+        icon: Eye,
+        badgeClass: "border-amber-500/30 bg-amber-500/12 text-amber-300",
+      };
+    case "WAIT_FOR_STABLE":
+      return {
+        label: "Wait For Stable",
+        icon: Clock,
+        badgeClass: "border-emerald-500/30 bg-emerald-500/12 text-emerald-300",
+      };
+    case "SCROLL":
+      return {
+        label: "Scroll",
+        icon: MousePointerClick,
+        badgeClass: "border-indigo-500/30 bg-indigo-500/12 text-indigo-300",
       };
     case "CALL_SKILL":
       return {
@@ -149,12 +170,74 @@ export function getActionStyleMeta(actionType: string | undefined): ActionStyleM
         icon: Database,
         badgeClass: "border-cyan-500/30 bg-cyan-500/12 text-cyan-300",
       };
+    case "WEB_CONNECT":
+      return {
+        label: "Web Connect",
+        icon: Globe,
+        badgeClass: "border-sky-500/30 bg-sky-500/12 text-sky-300",
+      };
+    case "WEB_NAVIGATE":
+      return {
+        label: "Web Navigate",
+        icon: Globe,
+        badgeClass: "border-sky-500/30 bg-sky-500/12 text-sky-300",
+      };
+    case "WEB_FILL":
+      return {
+        label: "Web Fill",
+        icon: Keyboard,
+        badgeClass: "border-cyan-500/30 bg-cyan-500/12 text-cyan-300",
+      };
+    case "WEB_SELECT":
+      return {
+        label: "Web Select",
+        icon: ListFilter,
+        badgeClass: "border-indigo-500/30 bg-indigo-500/12 text-indigo-300",
+      };
+    case "WEB_CLICK":
+      return {
+        label: "Web Click",
+        icon: MousePointerClick,
+        badgeClass: "border-indigo-500/30 bg-indigo-500/12 text-indigo-300",
+      };
+    case "WEB_UPLOAD_FILE":
+      return {
+        label: "Web Upload",
+        icon: Upload,
+        badgeClass: "border-emerald-500/30 bg-emerald-500/12 text-emerald-300",
+      };
+    case "WEB_WAIT_FOR":
+      return {
+        label: "Web Wait For",
+        icon: Hourglass,
+        badgeClass: "border-amber-500/30 bg-amber-500/12 text-amber-300",
+      };
+    case "WEB_EXTRACT_TEXT":
+      return {
+        label: "Web Extract",
+        icon: Download,
+        badgeClass: "border-emerald-500/30 bg-emerald-500/12 text-emerald-300",
+      };
     default:
       return {
         label: norm || "Action",
         icon: CheckCircle2,
         badgeClass: "border-border bg-secondary text-secondary-foreground",
       };
+  }
+}
+
+function redactUrlForSummary(rawUrl: string | undefined): string {
+  if (!rawUrl) return "";
+  try {
+    const u = new URL(rawUrl);
+    u.username = "";
+    u.password = "";
+    u.search = "";
+    u.hash = "";
+    return u.toString();
+  } catch {
+    return rawUrl.split("?")[0]?.split("#")[0] || "";
   }
 }
 
@@ -166,13 +249,43 @@ export function getActionParamSummary(
   const norm = String(act.action_type || "").toUpperCase();
   if (norm === "FOCUS_WINDOW") return act.window_title || "Remote Desktop*";
   if (norm === "TYPE_FILE_PATH") return act.file_path || "{document_fullpath}";
-  if (norm === "TYPE_TEXT") {
+  if (norm === "TYPE_TEXT" || norm === "WEB_FILL") {
     if (isSensitive && !revealed) return "••••••••••••";
-    return act.text || "";
+    return act.text ?? (norm === "WEB_FILL" ? act.value || "" : "");
+  }
+  if (norm === "WEB_CONNECT") {
+    const mode = act.mode || "persistent";
+    const target = mode === "cdp" ? redactUrlForSummary(act.cdp_url) : act.profile_name || "default";
+    return `${mode}: ${target}${act.draft_only === false ? "" : " (draft-only)"}`;
+  }
+  if (norm === "WEB_NAVIGATE") return redactUrlForSummary(act.url);
+  if (norm === "WEB_UPLOAD_FILE") {
+    if (Array.isArray(act.file_paths)) return act.file_paths.join(", ");
+    if (typeof act.file_paths === "string") return act.file_paths;
+    return act.file_path || "{document_fullpath}";
+  }
+  if (norm === "WEB_SELECT") return String(act.label || act.value || "");
+  if (norm === "WEB_WAIT_FOR") {
+    if (act.url_contains) return `URL contains "${act.url_contains}"`;
+    if (act.load_state) return `Load state: ${act.load_state}`;
+    return `${act.locator?.value || act.locator?.name || "Element"} (${act.state || "visible"})`;
+  }
+  if (norm === "WEB_EXTRACT_TEXT") {
+    return `-> {${act.extract_to_var || act.variable || "extracted_web_text"}}`;
   }
   if (norm === "WAIT_FOR_ELEMENT") {
     const loc = act.locator?.prompt || act.locator?.value || act.locator?.target || "Element";
     return `${loc} (${act.timeout_s ?? 5}s timeout)`;
+  }
+  if (norm === "WAIT_FOR_CHANGE") {
+    return `${act.question || "Any screen change"} (${act.timeout_s ?? 10}s timeout)`;
+  }
+  if (norm === "WAIT_FOR_STABLE") {
+    return `${act.stable_ms ?? 600} ms stable (${act.timeout_s ?? 10}s timeout)`;
+  }
+  if (norm === "SCROLL") {
+    const delta = act.delta ?? -360;
+    return `${delta > 0 ? "Up" : "Down"} (delta ${delta})`;
   }
   if (norm === "CALL_SKILL") return `Skill: ${act.skill_id || ""}`;
   if (norm === "HOTKEY" || norm === "PRESS_KEY") {
@@ -203,11 +316,14 @@ export const ACTION_TYPE_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "CLICK", label: "Click Element" },
   { value: "DOUBLE_CLICK", label: "Double Click" },
   { value: "RIGHT_CLICK", label: "Right Click" },
+  { value: "SCROLL", label: "Scroll Wheel" },
   { value: "TYPE_TEXT", label: "Type Text" },
   { value: "TYPE_FILE_PATH", label: "Type File Path" },
   { value: "HOTKEY", label: "Hotkey / Shortcut" },
   { value: "FOCUS_WINDOW", label: "Focus Window" },
   { value: "WAIT_FOR_ELEMENT", label: "Wait For Element" },
+  { value: "WAIT_FOR_CHANGE", label: "Wait For Change (Diff)" },
+  { value: "WAIT_FOR_STABLE", label: "Wait For Stable UI" },
   { value: "VERIFY_SCREEN", label: "Verify Screen" },
   { value: "DELAY", label: "Delay / Pause" },
   { value: "FOR_EACH_DOCUMENT", label: "For Each Document (Loop)" },
@@ -219,4 +335,12 @@ export const ACTION_TYPE_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "SET_VARIABLE", label: "Set Variable" },
   { value: "POWERSHELL", label: "PowerShell / Script" },
   { value: "CALL_SKILL", label: "Call Sub-Skill" },
+  { value: "WEB_CONNECT", label: "Web: Connect Browser" },
+  { value: "WEB_NAVIGATE", label: "Web: Navigate URL" },
+  { value: "WEB_FILL", label: "Web: Fill Input" },
+  { value: "WEB_SELECT", label: "Web: Select Option" },
+  { value: "WEB_CLICK", label: "Web: Click Element" },
+  { value: "WEB_UPLOAD_FILE", label: "Web: Upload File(s)" },
+  { value: "WEB_WAIT_FOR", label: "Web: Wait For" },
+  { value: "WEB_EXTRACT_TEXT", label: "Web: Extract Text" },
 ];

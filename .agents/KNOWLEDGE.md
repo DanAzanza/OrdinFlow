@@ -6,9 +6,11 @@
 
 ## 1. Hardware & VLM Constraints
 
-### 🎯 Qwen Vision Model 28px Patch Alignment
+### 🎯 Qwen Vision Model 28px Patch Alignment & Single-Image Grounding
 * Vision transformers (Qwen2.5-VL / Qwen3-VL) use a $14\times14$ patch grid with $2\times2$ spatial pooling $\rightarrow$ unit size **$28\times28$ px**.
-* Crops and bounding boxes in `SoMGrounder` must be floored to multiples of **28 px** (`(val // 28) * 28`) to eliminate padding tokens and interpolation blur.
+* Crops and bounding boxes in `core/computer_use/diff.py` and `vlm_grounding.py` are aligned to multiples of **28 px** with direct resize (no letterbox padding) capped at `max_dim=1120`.
+* Grounding uses Qwen3-VL native `[0, 1000]` coordinates with flat GBNF-safe JSON schemas (no `anyOf`/nullable arrays, because `llama-cpp-python` rejects them) and sends **at most 1 image per VLM call** (a single 1120×1120 image consumes ~1600 vision tokens inside the 4096 `n_ctx` budget). Small elements (`< 12%` of width & height when downscaled below `0.85`) trigger a second 448×448 coarse-to-fine zoom call.
+* Dirty-region diffing uses exact full-resolution grayscale **CRC32** fingerprints (avoiding lossy hash collisions on small text changes like `"OK"` → `"Fehler"`) and a 3×3 morphological `OPEN` *before* dilation to suppress blinking 2px text carets.
 
 ### ⚡ 4096 VRAM Budget on ~4GB APUs/GPUs
 * Total prompt + vision token budget must stay $\le 4096$ to prevent `VK_ERROR_OUT_OF_DEVICE_MEMORY`.
@@ -26,13 +28,15 @@
 * Secondary monitors left/above primary display have negative origins ($x_v < 0, y_v < 0$). Bounds require `SM_XVIRTUALSCREEN` (76) / `SM_YVIRTUALSCREEN` (77) offsets.
 * Set Per-Monitor V2 DPI awareness (`-4`) before GDI `BitBlt` captures.
 
-### 📋 Win64 Ctypes Pointer Truncation & Clipboard Yield Delay
+### 📋 Win64 Ctypes Pointer Truncation, 40-Byte `INPUT` Struct & Clipboard Yield Delay
 * 64-bit Python defaults `ctypes` returns to 32-bit `c_int` (causes access violation `0xc0000005`). All memory handles must declare `restype = ctypes.c_void_p`.
-* Pasting via `Ctrl+V` requires an **80ms yield delay** (`time.sleep(0.08)`) for target message pumps before restoring clipboard data.
+* `SendInput`'s `INPUT` union struct MUST be **40 bytes** on 64-bit Windows (containing `_MOUSEINPUT`, `_KEYBDINPUT`, `_HARDWAREINPUT` with `_ULONG_PTR` `dwExtraInfo`), and negative wheel deltas must be masked `& 0xFFFFFFFF` as unsigned DWORDs.
+* Pasting via `Ctrl+V` requires an **80ms yield delay** (`time.sleep(0.08)`) for target message pumps before restoring clipboard data; set `CanIncludeInClipboardHistory = 0` and `ExcludeClipboardContentFromMonitorProcessing = 0` to keep PII out of Windows Clipboard History (`Win+V`).
 
-### 🪟 Win32 GDI 10,000 Handle Quota
+### 🪟 Win32 GDI 10,000 Handle Quota & 16/24bpp RDP Capture Safety
 * Hard Windows quota: 10,000 GDI handles per process.
 * Device Contexts and Bitmaps (`DeleteDC`, `ReleaseDC`, `DeleteObject`) must be deterministically released in `finally` blocks immediately after `BitBlt`. Leaks cause silent `ERROR_NO_MORE_USER_HANDLES`.
+* Use **`GetDIBits` with a 32-bit top-down `BITMAPINFOHEADER`** (`biHeight = -h`, `biBitCount = 32`), never `GetBitmapBits`, which crashes/corrupts on 16bpp/24bpp RDP/Citrix sessions.
 
 ### 🪟 Windows COM `IUIAutomation` MTA Threading & 64-bit HWND
 * UIA COM requires Multi-Threaded Apartment (`CoInitializeEx(0, 0x0)`).

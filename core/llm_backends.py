@@ -707,9 +707,15 @@ class _ServerBackend(LLMBackend):
             max_tok = 512
 
         grammar_str = payload.get("grammar")
+        json_schema = payload.get("json_schema")
         extra_kwargs: dict[str, Any] = {}
         if grammar_str and isinstance(grammar_str, str):
             extra_kwargs["extra_body"] = {"grammar": grammar_str}
+        elif json_schema and isinstance(json_schema, dict):
+            extra_kwargs["response_format"] = {
+                "type": "json_object",
+                "schema": json_schema,
+            }
 
         try:
             resp = self._client.chat.completions.create(  # type: ignore[attr-defined]
@@ -721,8 +727,13 @@ class _ServerBackend(LLMBackend):
             )
             return (resp.choices[0].message.content or "").strip()  # type: ignore[union-attr, attr-defined]
         except (AttributeError, RuntimeError, ValueError, TypeError, Exception) as e:
-            if extra_kwargs and ("grammar" in str(e).lower() or "400" in str(e)):
-                logger.warning("[-] Remote server rejected GBNF grammar (%s). Retrying unconstrained...", e)
+            if extra_kwargs and (
+                "grammar" in str(e).lower()
+                or "response_format" in str(e).lower()
+                or "schema" in str(e).lower()
+                or "400" in str(e)
+            ):
+                logger.warning("[-] Remote server rejected grammar/response_format (%s). Retrying unconstrained...", e)
                 try:
                     resp = self._client.chat.completions.create(  # type: ignore[attr-defined]
                         model=getattr(self.config, "server_model", "local-model"),

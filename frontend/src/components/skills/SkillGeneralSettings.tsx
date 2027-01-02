@@ -240,15 +240,6 @@ export function SkillGeneralSettings({
                     />
                     Ensure Window Maximized
                   </label>
-                  <label className="flex cursor-pointer items-center gap-2 text-xs">
-                    <Checkbox
-                      checked={Boolean(skill.recover_hung_process)}
-                      onCheckedChange={(checked) =>
-                        onChangeSkill({ recover_hung_process: Boolean(checked) })
-                      }
-                    />
-                    Auto-Restart if Process Freezes
-                  </label>
                 </div>
               </div>
             )}

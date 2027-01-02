@@ -5,13 +5,13 @@ from __future__ import annotations
 import os
 import pytest
 
-from core.skills.action_executor import execute_type_file_path
+from core.computer_use.input import input_shield, set_block_input
+from core.computer_use.models import GroundingMatch
+from core.computer_use.session import ComputerUseSession
 from core.skills.engines.export_engine import ExportEngine
 from core.skills.exceptions import SkillActionError
-from core.skills.grounder import SoMGrounder
 from core.skills.manager import SkillManager
 from core.skills.models import SkillTask
-from core.skills.shield import input_shield, set_block_input
 from core.skills.text_helpers import substitute_placeholders
 
 
@@ -96,13 +96,13 @@ def test_skill_executor_retry_logic(tmp_path, monkeypatch):
 
     attempts = []
 
-    def mock_locate(locator, window_title=None, vision_extractor=None):
+    def mock_locate(self, locator, window_title=None, prefer_diff=False, reuse_frame=None):
         attempts.append(len(attempts) + 1)
         if len(attempts) < 3:
             return None
-        return (100, 200)
+        return GroundingMatch(100, 200, None, "ocr", 1.0)
 
-    monkeypatch.setattr(SoMGrounder, "locate_target", mock_locate)
+    monkeypatch.setattr("core.computer_use.grounding.UnifiedGrounder.locate", mock_locate)
 
     skill = {
         "id": "retry_skill",
@@ -489,7 +489,7 @@ def test_type_file_path_save_mode_and_rdp(tmp_path, monkeypatch):
 
     pasted_values: list[str] = []
     monkeypatch.setattr(
-        "core.skills.action_executor.paste_text_via_clipboard",
+        "core.computer_use.session.paste_text_via_clipboard",
         lambda text, *args, **kwargs: pasted_values.append(text) or True,
     )
 
@@ -500,7 +500,7 @@ def test_type_file_path_save_mode_and_rdp(tmp_path, monkeypatch):
         "file_path": str(dest_file),
     }
 
-    ok = execute_type_file_path(
+    out = ComputerUseSession().type_file_path(
         step=step,
         step_id="save_as_file",
         context={},
@@ -508,7 +508,7 @@ def test_type_file_path_save_mode_and_rdp(tmp_path, monkeypatch):
         rdp_prefix=r"\\tsclient\G",
         substitute_fn=substitute_placeholders,
     )
-    assert ok is True
+    assert out.success is True
     assert dest_dir.is_dir()
     assert len(pasted_values) == 1
     assert "target_output.cdr" in pasted_values[0]

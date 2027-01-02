@@ -9,16 +9,27 @@ import math
 import re
 import sys
 import time
+from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
 from flask import Blueprint, jsonify, request
 
+from core.computer_use import (
+    Rect,
+    SkillRecorder,
+    UIALocator,
+    build_recorded_locator,
+    capture_rect,
+    capture_window,
+    get_foreground_hwnd,
+    get_window_rect,
+)
+from core.computer_use.recorder import ocr_snippet
 from core.skills import (
     SkillActionError,
     SkillManager,
     SkillQueueManager,
-    SoMGrounder,
     get_skill_manager,
     get_skill_queue_manager,
 )
@@ -222,8 +233,6 @@ def ai_modify_skill():
 @skills_api_bp.route("/api/skills/recorder/start", methods=["POST"])
 def start_skill_recorder():
     """Starts the interactive desktop macro recorder."""
-    from core.skill_recorder import SkillRecorder
-
     data = request.json or {}
     skill_name = data.get("skill_name", "New Recorded Skill")
     recorder = SkillRecorder.get_instance()
@@ -238,8 +247,6 @@ def start_skill_recorder():
 @skills_api_bp.route("/api/skills/recorder/stop", methods=["POST"])
 def stop_skill_recorder():
     """Stops the macro recorder and returns captured actions."""
-    from core.skill_recorder import SkillRecorder
-
     recorder = SkillRecorder.get_instance()
     skill_obj = recorder.stop_recording()
     return jsonify({"status": "stopped", "skill": skill_obj})
@@ -248,25 +255,20 @@ def stop_skill_recorder():
 @skills_api_bp.route("/api/skills/recorder/status", methods=["GET"])
 def status_skill_recorder():
     """Returns recording status and captured step counts."""
-    from core.skill_recorder import SkillRecorder
-
     recorder = SkillRecorder.get_instance()
     return jsonify(recorder.get_status())
 
 
 @skills_api_bp.route("/api/skills/pick_element", methods=["POST"])
 def pick_element_live():
-    """Captures live screen context at the active cursor position to pick element text and coordinates."""
+    """Captures UIA element, window-relative `rel_pos`, and cursor-centered OCR at cursor position."""
     data = request.json or {}
-    window_title = data.get("window_title")
+    window_title = str(data.get("window_title") or "").strip()
 
     raw_delay = data.get("delay_seconds", 0.5)
     try:
         delay_s = float(raw_delay)
-        if math.isnan(delay_s) or math.isinf(delay_s):
-            delay_s = 0.5
-        else:
-            delay_s = max(0.0, min(delay_s, 5.0))
+        delay_s = 0.5 if (math.isnan(delay_s) or math.isinf(delay_s)) else max(0.0, min(delay_s, 5.0))
     except (ValueError, TypeError):
         delay_s = 0.5
     if delay_s > 0:
@@ -275,55 +277,44 @@ def pick_element_live():
     cur_x, cur_y = 0, 0
     if sys.platform == "win32":
         try:
-            pt = ctypes.wintypes.POINT()  # type: ignore[attr-defined]
+            pt = wintypes.POINT()
             ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))  # type: ignore[union-attr]
-            cur_x, cur_y = pt.x, pt.y
+            cur_x, cur_y = int(pt.x), int(pt.y)
         except Exception as e:
             logger.debug("[skills_api] Failed to get cursor position: %s", e)
 
-    screen = SoMGrounder.capture_screen(window_title)
-    if not screen:
-        return jsonify({"error": "Screen could not be captured"}), 500
+    uia_elem = UIALocator.element_from_point(cur_x, cur_y)
+
+    rel_pos: list[float] | None = None
+    frame = capture_window(window_title) if window_title else None
+    if frame is not None and frame.width > 0 and frame.height > 0:
+        lx, ly = frame.to_local_coords(cur_x, cur_y)
+        if 0 <= lx <= frame.width and 0 <= ly <= frame.height:
+            rel_pos = [round(lx / frame.width, 4), round(ly / frame.height, 4)]
+    elif sys.platform == "win32":
+        fg = get_foreground_hwnd()
+        wrect = get_window_rect(fg) if fg else None
+        if wrect is not None and wrect.width > 0 and wrect.height > 0:
+            rx = max(0.0, min(1.0, (cur_x - wrect.left) / wrect.width))
+            ry = max(0.0, min(1.0, (cur_y - wrect.top) / wrect.height))
+            rel_pos = [round(rx, 4), round(ry, 4)]
 
     ocr_text = ""
-    try:
-        import numpy as np
+    snippet = capture_rect(Rect(cur_x - 120, cur_y - 40, cur_x + 120, cur_y + 40))
+    if snippet is not None:
+        ocr_text = ocr_snippet(snippet)
 
-        from core.image_processing import run_rapid_ocr
-
-        img_np = np.array(screen)
-        res = run_rapid_ocr(img_np)
-        if res:
-            best_dist = float("inf")
-            best_text = ""
-            for line in res:
-                box, text, _ = line
-                t = text.strip()
-                if not t:
-                    continue
-                xs = [float(p[0]) for p in box]
-                ys = [float(p[1]) for p in box]
-                bx = sum(xs) / len(xs)
-                by = sum(ys) / len(ys)
-                dist = ((bx - cur_x) ** 2 + (by - cur_y) ** 2) ** 0.5
-                if dist < best_dist and dist < 250:
-                    best_dist = dist
-                    best_text = t
-
-            ocr_text = best_text
-    except Exception as e:
-        logger.debug("[pick_element_live] RapidOCR snippet error: %s", e)
+    locator, _ = build_recorded_locator(
+        cur_x, cur_y, uia_elem=uia_elem, ocr_text=ocr_text, rel_pos=rel_pos
+    )
+    locator.setdefault("offset", [0, 0])
 
     return jsonify(
         {
             "status": "ok",
             "cursor": [cur_x, cur_y],
             "ocr_text": ocr_text,
-            "locator": {
-                "type": "ocr_contains" if ocr_text else "smart",
-                "prompt": ocr_text or f"Element at ({cur_x}, {cur_y})",
-                "offset": [0, 0],
-            },
+            "locator": locator,
         }
     )
 
@@ -354,19 +345,32 @@ def test_run_skill():
         ), 400
 
     # If the skill definition requires a source document but none was provided
-    requires_doc = False
+    def _collect_actions_recursive(actions: Any) -> list[dict[str, Any]]:
+        found: list[dict[str, Any]] = []
+        if not isinstance(actions, list):
+            return found
+        for act in actions:
+            if not isinstance(act, dict):
+                continue
+            found.append(act)
+            for key in ("then_actions", "else_actions", "actions"):
+                found.extend(_collect_actions_recursive(act.get(key)))
+        return found
+
     all_actions: list[dict[str, Any]] = []
     for task in skill_def.get("tasks", []):
         if isinstance(task, dict):
-            all_actions.extend(task.get("actions", []))
-    for act in skill_def.get("steps", []) + skill_def.get("actions", []):
-        if isinstance(act, dict):
-            all_actions.append(act)
+            all_actions.extend(_collect_actions_recursive(task.get("actions", [])))
+    all_actions.extend(_collect_actions_recursive(skill_def.get("steps", [])))
+    all_actions.extend(_collect_actions_recursive(skill_def.get("actions", [])))
 
+    requires_doc = False
     for act in all_actions:
         act_type = str(act.get("action_type") or act.get("type", "")).upper()
-        cmd = str(act.get("command", "") or act.get("script", "") or act.get("file_path", ""))
-        if act_type == "TYPE_FILE_PATH" or "{document_fullpath}" in cmd:
+        raw_fp = act.get("file_path", "")
+        raw_fps = act.get("file_paths", "")
+        cmd = f"{act.get('command', '')} {act.get('script', '')} {raw_fp} {raw_fps}"
+        if act_type in ("TYPE_FILE_PATH", "WEB_UPLOAD_FILE") or "{document_fullpath}" in cmd:
             requires_doc = True
             break
 

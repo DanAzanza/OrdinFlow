@@ -20,6 +20,20 @@ import routes.api.skills_api as skills_api_mod
 from routes.state import DashboardState
 
 
+@pytest.fixture(autouse=True)
+def _isolate_failure_screenshots(monkeypatch):
+    """Prevent tests from capturing or saving real desktop screenshots into the repo."""
+
+    def _noop_screenshot(step_id: str, desc: str = "", window_title: str | None = None) -> None:
+        return None
+
+    monkeypatch.setattr("core.computer_use.window.save_failure_screenshot", _noop_screenshot)
+    monkeypatch.setattr("core.computer_use.session.save_failure_screenshot", _noop_screenshot)
+    monkeypatch.setattr("core.skills.engines.export_engine.save_failure_screenshot", _noop_screenshot)
+    monkeypatch.setattr("core.web_use.session.save_web_failure_screenshot", lambda page, step_id, desc="": None)
+    monkeypatch.setattr("core.web_use.dispatcher.save_web_failure_screenshot", lambda page, step_id, desc="": None)
+
+
 @pytest.fixture
 def test_sandbox():
     """Provides a completely isolated sandbox filesystem for tests."""

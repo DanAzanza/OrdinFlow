@@ -34,7 +34,6 @@ class SkillActionDict(TypedDict, total=False):
     poll_interval_s: float
     launch_skill_id: str
     maximize_window: bool
-    recover_hung_process: bool
     condition: dict[str, Any] | str | bool
     then_actions: list[SkillActionDict | dict[str, Any]]
     else_actions: list[SkillActionDict | dict[str, Any]]
@@ -44,6 +43,26 @@ class SkillActionDict(TypedDict, total=False):
     variable: str
     expected: Any
     pattern: str
+    url: str
+    allowed_hosts: list[str] | str
+    draft_only: bool
+    forbidden_submit_terms: list[str]
+    mode: str
+    cdp_url: str
+    profile_name: str
+    channel: str
+    headless: bool
+    frame: str | list[str]
+    file_paths: list[str] | str
+    select_by: str
+    attribute: str
+    state: str
+    load_state: str
+    url_contains: str
+    clear: bool
+    required: bool
+    via_file_chooser: bool
+    create_tab_if_missing: bool
 
 
 class SkillTaskBlockDict(TypedDict, total=False):

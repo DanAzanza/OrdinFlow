@@ -3,7 +3,7 @@
 Covers:
 1. PDF split page coverage assertion (zero data loss on missing pages).
 2. AllPagesEmptyError trashing (Recycle Bin preservation).
-3. RPA SoMGrounder exact match precedence over substring matches.
+3. RPA UnifiedGrounder exact match precedence over substring matches.
 4. Name clustering subsumption bonus (complete name wins over fragment).
 5. RPA credential masking and clipboard bypass.
 6. API Host header validation and session token enforcement.
@@ -17,8 +17,9 @@ from unittest.mock import patch
 
 from flask import Flask
 
+from core.computer_use.grounding import UnifiedGrounder
+from core.computer_use.models import CapturedFrame
 from core.file_service import FileService
-from core.skills.grounder import SoMGrounder
 from core.state import DashboardState
 from core.voting import cluster_votes, evaluate_field_consensus
 from routes.api import api_bp
@@ -98,16 +99,15 @@ def test_grounder_exact_match_precedence():
         ([[10, 10], [50, 10], [50, 30], [10, 30]], "Sub Term Extra", 0.9),
         ([[100, 100], [140, 100], [140, 120], [100, 120]], "Term", 0.95),
     ]
-
+    frame = CapturedFrame(Image.new("RGB", (200, 200)), 0, 0, 200, 200, 0.0)
     with (
-        patch.object(SoMGrounder, "capture_screen", return_value=Image.new("RGB", (200, 200))),
+        patch("core.computer_use.grounding.capture_window", return_value=frame),
         patch("core.image_processing.run_rapid_ocr", return_value=mock_ocr),
     ):
         locator = {"type": "ocr_text", "value": "Term", "offset": [0, 0]}
-        coords = SoMGrounder.locate_target(locator)
-        assert coords is not None
-        assert coords[0] == 120
-        assert coords[1] == 110
+        match = UnifiedGrounder().locate(locator)
+        assert match is not None
+        assert (match.x, match.y) == (120, 110)
 
 
 def test_subsumption_string_clustering():
@@ -162,26 +162,27 @@ def test_voting_intra_cluster_consistency_discount():
 
 def test_action_executor_masks_secret_and_disables_clipboard():
     """Verifies that sensitive credentials force use_clipboard = False."""
-    from core.skills.action_executor import execute_type_text
+    from core.computer_use.session import ComputerUseSession
 
     step = {
         "text": "MySecretPassword123!",
         "is_secret": True,
         "use_clipboard": True,
     }
-
+    cu = ComputerUseSession()
     with (
-        patch("core.skills.action_executor.paste_text_via_clipboard") as mock_paste,
-        patch("core.skills.action_executor.type_unicode_text") as mock_type,
+        patch("core.computer_use.session.paste_text_via_clipboard") as mock_paste,
+        patch("core.computer_use.session.type_unicode_text") as mock_type,
     ):
-        res = execute_type_text(
+        out = cu.type_text(
             step=step,
             step_id="step_1",
             action_type="TYPE_TEXT",
             context={},
+            target_window=None,
             substitute_fn=lambda t, c: t,
         )
-        assert res is True
+        assert out.success is True
         mock_paste.assert_not_called()
         mock_type.assert_called_once_with("MySecretPassword123!", press_enter=False)
 
@@ -448,7 +449,7 @@ def test_extraction_pipeline_does_not_log_pii_at_info_level(caplog, test_sandbox
 
 def test_save_failure_screenshot_pruning(tmp_path):
     """Verifies that prune_failure_screenshots enforces retention limit and deletes oldest files."""
-    from core.skills.window_manager import prune_failure_screenshots
+    from core.computer_use.window import prune_failure_screenshots
 
     fail_dir = tmp_path / "rpa_failures"
     fail_dir.mkdir(parents=True, exist_ok=True)
@@ -562,27 +563,24 @@ def test_multi_page_document_shared_pdf_voting_pool(test_sandbox):
 
 
 def test_som_grounder_locate_target_null_offset_handling():
-    """Verifies SoMGrounder.locate_target succeeds via RapidOCR when offset is explicitly None."""
+    """Verifies UnifiedGrounder.locate succeeds via RapidOCR when offset is explicitly None."""
     from unittest.mock import patch
     from PIL import Image
-    from core.skills.grounder import SoMGrounder
 
-    mock_screen = Image.new("RGB", (300, 200), color=(255, 255, 255))
+    frame = CapturedFrame(Image.new("RGB", (300, 200), color=(255, 255, 255)), 0, 0, 300, 200, 0.0)
     locator = {"type": "ocr_text", "value": "Save", "offset": None}
-
     mock_ocr_result = [
         ([[10.0, 20.0], [50.0, 20.0], [50.0, 40.0], [10.0, 40.0]], "Save", 0.99)
     ]
 
     with (
-        patch("core.skills.grounder.SoMGrounder.capture_screen", return_value=mock_screen),
+        patch("core.computer_use.grounding.capture_window", return_value=frame),
         patch("core.image_processing.run_rapid_ocr", return_value=mock_ocr_result),
     ):
-        coords = SoMGrounder.locate_target(locator)
+        match = UnifiedGrounder().locate(locator)
 
-    assert coords is not None
-    # cx = (10+50+50+10)/4 = 30, cy = (20+20+40+40)/4 = 30
-    assert coords == (30, 30)
+    assert match is not None
+    assert (match.x, match.y) == (30, 30)
 
 
 def test_export_engine_extract_ui_text_rapid_ocr_fallback():
@@ -611,13 +609,13 @@ def test_export_engine_extract_ui_text_rapid_ocr_fallback():
     engine = ExportEngine(skill_def)
     context = {}
 
-    mock_screen = Image.new("RGB", (200, 100), color=(255, 255, 255))
+    mock_frame = CapturedFrame(Image.new("RGB", (200, 100), color=(255, 255, 255)), 0, 0, 200, 100, 0.0)
     mock_ocr_result = [
         ([[5.0, 5.0], [50.0, 5.0], [50.0, 25.0], [5.0, 25.0]], "ActualScreenText", 0.98)
     ]
 
     with (
-        patch("core.skills.grounder.SoMGrounder.capture_screen", return_value=mock_screen),
+        patch("core.computer_use.session.capture_window", return_value=mock_frame),
         patch("core.image_processing.run_rapid_ocr", return_value=mock_ocr_result),
     ):
         success = engine.execute_actions(context=context)
@@ -654,8 +652,8 @@ def test_export_engine_extract_ui_text_required_fails_when_empty():
     context = {}
 
     with (
-        patch("core.skills.uia_locator.UIALocator.is_available", return_value=False),
-        patch("core.skills.grounder.SoMGrounder.capture_screen", return_value=None),
+        patch("core.computer_use.uia.UIALocator.is_available", return_value=False),
+        patch("core.computer_use.session.capture_window", return_value=None),
     ):
         success = engine.execute_actions(context=context)
 
@@ -781,7 +779,12 @@ def test_skills_pick_element_delay_sanitization(client):
     """Verifies pick_element bounds delay_seconds and handles malformed floats gracefully."""
     from unittest.mock import patch
 
-    with patch("time.sleep") as mock_sleep, patch("core.skills.SoMGrounder.capture_screen", return_value=None):
+    with (
+        patch("time.sleep") as mock_sleep,
+        patch("routes.api.skills_api.capture_window", return_value=None),
+        patch("routes.api.skills_api.capture_rect", return_value=None),
+        patch("routes.api.skills_api.UIALocator.element_from_point", return_value=None),
+    ):
         # Normal float
         client.post("/api/skills/pick_element", json={"delay_seconds": 1.5}, headers={"Host": "localhost"})
         assert mock_sleep.call_count == 1

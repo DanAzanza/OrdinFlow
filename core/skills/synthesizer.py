@@ -150,13 +150,24 @@ class SkillSynthesizer:
 
             if act_type == "FOCUS_WINDOW":
                 act["window_title"] = s.get("window_title", "Remote Desktop*")
-            elif act_type in ("CLICK", "DOUBLE_CLICK"):
+            elif act_type in ("CLICK", "DOUBLE_CLICK", "RIGHT_CLICK"):
                 act["locator"] = s.get("locator", {"type": "auto", "prompt": ""})
+            elif act_type == "SCROLL":
+                act["delta"] = int(s.get("delta", -360))
+                if s.get("locator"):
+                    act["locator"] = s["locator"]
             elif act_type == "HOTKEY":
                 act["keys"] = s.get("keys", [])
             elif act_type == "WAIT_FOR_ELEMENT":
                 act["locator"] = s.get("locator", {"type": "ocr_exact", "prompt": ""})
                 act["timeout_s"] = float(s.get("timeout_s", 10.0))
+            elif act_type == "WAIT_FOR_CHANGE":
+                act["timeout_s"] = float(s.get("timeout_s", 10.0))
+                if s.get("question"):
+                    act["question"] = str(s["question"])
+            elif act_type == "WAIT_FOR_STABLE":
+                act["timeout_s"] = float(s.get("timeout_s", 10.0))
+                act["stable_ms"] = int(s.get("stable_ms", 600))
             elif act_type in ("DELAY", "SLEEP", "WAIT"):
                 if "duration_s" in s:
                     act["duration_s"] = float(s["duration_s"])
@@ -318,7 +329,11 @@ class SkillSynthesizer:
                     "You can answer questions about the skill, explain what you can do, or update the skill according to instructions.\n\n"
                     "SUPPORTED RPA ACTION TYPES & SCHEMA:\n"
                     "- FOCUS_WINDOW: {'action_type': 'FOCUS_WINDOW', 'window_title': 'App*', 'maximize_window': true}\n"
-                    "- CLICK / DOUBLE_CLICK / RIGHT_CLICK: {'action_type': 'CLICK', 'locator': {'type': 'auto', 'prompt': 'Save'}, 'provider': 'auto'|'uia'|'vision'}\n"
+                    "- CLICK / DOUBLE_CLICK / RIGHT_CLICK: {'action_type': 'CLICK', 'locator': {'type': 'auto', 'prompt': 'Save'}, 'verify_change': false}\n"
+                    "- SCROLL: {'action_type': 'SCROLL', 'delta': -360, 'locator': {...}}\n"
+                    "- WAIT_FOR_ELEMENT: {'action_type': 'WAIT_FOR_ELEMENT', 'locator': {'type': 'ocr_contains', 'prompt': 'OK'}, 'timeout_s': 10}\n"
+                    "- WAIT_FOR_CHANGE: {'action_type': 'WAIT_FOR_CHANGE', 'question': 'Did the save dialog appear?', 'timeout_s': 10}\n"
+                    "- WAIT_FOR_STABLE: {'action_type': 'WAIT_FOR_STABLE', 'stable_ms': 600, 'timeout_s': 10}\n"
                     "- HOTKEY: {'action_type': 'HOTKEY', 'keys': ['ctrl', 's']}\n"
                     "- TYPE_TEXT: {'action_type': 'TYPE_TEXT', 'text': '{Nachname}', 'press_enter': true}\n"
                     "- TYPE_FILE_PATH: {'action_type': 'TYPE_FILE_PATH', 'file_path': '{document_fullpath}', 'press_enter': true}\n"

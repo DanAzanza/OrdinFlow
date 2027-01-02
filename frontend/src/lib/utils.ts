@@ -278,7 +278,7 @@ export function formatPageRange(pages: unknown): string {
 export function isActionSensitive(act: SkillAction | null | undefined): boolean {
   if (!act) return false;
   if (act.is_secret) return true;
-  const text = `${act.description || ""} ${act.text || ""}`.toLowerCase();
+  const text = `${act.description || ""} ${act.text || ""} ${act.action_type === "WEB_FILL" ? act.value || "" : ""}`.toLowerCase();
   return /\b(password|passwort|kennwort|geheim|secret|pin|api_key|token|access_key|auth_token|bearer)\b/i.test(
     text,
   );

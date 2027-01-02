@@ -65,20 +65,32 @@ export function SkillActionRow({
     "CLICK",
     "DOUBLE_CLICK",
     "RIGHT_CLICK",
+    "SCROLL",
     "WAIT_FOR_ELEMENT",
     "VERIFY_SCREEN",
     "EXTRACT_UI_TEXT",
   ].includes(normType);
-  const showVars = normType === "TYPE_TEXT" || normType === "TYPE_FILE_PATH";
+  const showVars = [
+    "TYPE_TEXT",
+    "TYPE_FILE_PATH",
+    "WEB_FILL",
+    "WEB_SELECT",
+    "WEB_NAVIGATE",
+    "WEB_UPLOAD_FILE",
+  ].includes(normType);
 
   const updateProp = (patch: Partial<SkillAction>) => {
     onChange({ ...action, ...patch });
   };
 
   const insertVariable = (varToken: string) => {
-    if (normType === "TYPE_FILE_PATH") {
+    if (normType === "TYPE_FILE_PATH" || normType === "WEB_UPLOAD_FILE") {
       updateProp({ file_path: `${action.file_path || ""}${varToken}` });
-    } else if (normType === "TYPE_TEXT") {
+    } else if (normType === "WEB_NAVIGATE") {
+      updateProp({ url: `${action.url || ""}${varToken}` });
+    } else if (normType === "WEB_SELECT") {
+      updateProp({ value: `${action.value || ""}${varToken}` });
+    } else if (normType === "TYPE_TEXT" || normType === "WEB_FILL") {
       updateProp({ text: `${action.text || ""}${varToken}` });
     }
   };
@@ -173,7 +185,7 @@ export function SkillActionRow({
             </Button>
           )}
 
-          {normType === "TYPE_TEXT" && sensitive && (
+          {(normType === "TYPE_TEXT" || normType === "WEB_FILL") && sensitive && (
             <Button
               variant="ghost"
               size="icon"
@@ -189,7 +201,7 @@ export function SkillActionRow({
             </Button>
           )}
 
-          {normType === "TYPE_TEXT" && (
+          {(normType === "TYPE_TEXT" || normType === "WEB_FILL") && (
             <Button
               variant="ghost"
               size="icon"
@@ -346,6 +358,72 @@ export function SkillActionRow({
             </div>
           )}
 
+          {normType === "SCROLL" && (
+            <div className="flex flex-col gap-1">
+              <Label>Scroll Delta (negative = down, positive = up)</Label>
+              <Input
+                type="number"
+                value={action.delta ?? -360}
+                onChange={(e) =>
+                  updateProp({ delta: parseInt(e.target.value, 10) || -360 })
+                }
+                className="h-8 font-mono text-xs"
+              />
+            </div>
+          )}
+
+          {normType === "WAIT_FOR_CHANGE" && (
+            <>
+              <div className="flex flex-col gap-1">
+                <Label>Diff Verification Question (optional)</Label>
+                <Input
+                  value={action.question || ""}
+                  onChange={(e) => updateProp({ question: e.target.value })}
+                  placeholder="Did the save dialog appear?"
+                  className="h-8 text-xs"
+                />
+              </div>
+              <div className="flex flex-col gap-1">
+                <Label>Timeout (s)</Label>
+                <Input
+                  type="number"
+                  value={action.timeout_s ?? 10}
+                  onChange={(e) =>
+                    updateProp({ timeout_s: parseFloat(e.target.value) || 10 })
+                  }
+                  className="h-8 font-mono text-xs"
+                />
+              </div>
+            </>
+          )}
+
+          {normType === "WAIT_FOR_STABLE" && (
+            <>
+              <div className="flex flex-col gap-1">
+                <Label>Stable Duration (ms)</Label>
+                <Input
+                  type="number"
+                  value={action.stable_ms ?? 600}
+                  onChange={(e) =>
+                    updateProp({ stable_ms: parseInt(e.target.value, 10) || 600 })
+                  }
+                  className="h-8 font-mono text-xs"
+                />
+              </div>
+              <div className="flex flex-col gap-1">
+                <Label>Timeout (s)</Label>
+                <Input
+                  type="number"
+                  value={action.timeout_s ?? 10}
+                  onChange={(e) =>
+                    updateProp({ timeout_s: parseFloat(e.target.value) || 10 })
+                  }
+                  className="h-8 font-mono text-xs"
+                />
+              </div>
+            </>
+          )}
+
           {canPick && (
             <div className="flex flex-col gap-1 sm:col-span-2">
               <Label>Locator Target (Prompt / OCR / Automation ID)</Label>
@@ -353,17 +431,17 @@ export function SkillActionRow({
                 value={
                   action.locator?.prompt ||
                   action.locator?.value ||
+                  action.locator?.name ||
                   action.locator?.automation_id ||
                   ""
                 }
-                onChange={(e) =>
-                  updateProp({
-                    locator: {
-                      ...(action.locator || { type: "auto" }),
-                      prompt: e.target.value,
-                    },
-                  })
-                }
+                onChange={(e) => {
+                  const nextLoc = { ...(action.locator || { type: "auto" }) };
+                  delete nextLoc.automation_id;
+                  delete nextLoc.name;
+                  nextLoc.prompt = e.target.value;
+                  updateProp({ locator: nextLoc });
+                }}
                 className="h-8 font-mono text-xs"
               />
             </div>

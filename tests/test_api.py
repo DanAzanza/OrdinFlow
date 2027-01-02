@@ -658,13 +658,19 @@ def test_api_skills_test_run(client, monkeypatch):
 def test_api_skills_pick_element(client, monkeypatch):
     from PIL import Image
 
-    from core.skills.grounder import SoMGrounder
+    from core.computer_use.models import CapturedFrame
 
-    # Mock screen capture
-    def mock_capture(win):
-        return Image.new("RGB", (100, 100), color="white")
-
-    monkeypatch.setattr(SoMGrounder, "capture_screen", mock_capture)
+    dummy_frame = CapturedFrame(
+        image=Image.new("RGB", (100, 100), color="white"),
+        origin_x=0,
+        origin_y=0,
+        width=100,
+        height=100,
+        timestamp=0.0,
+    )
+    monkeypatch.setattr("routes.api.skills_api.capture_window", lambda win: dummy_frame)
+    monkeypatch.setattr("routes.api.skills_api.capture_rect", lambda rect: Image.new("RGB", (100, 40), color="white"))
+    monkeypatch.setattr("routes.api.skills_api.UIALocator.element_from_point", lambda x, y: None)
 
     res = client.post("/api/skills/pick_element", json={"delay_seconds": 0.0})
     assert res.status_code == 200

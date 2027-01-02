@@ -12,6 +12,7 @@ from typing import Any
 
 import yaml
 
+from core.case_metadata import CASE_META_FILENAME, cascade_skill_rename_in_case_metadata
 from core.skills.base import BaseSkill
 from core.skills.engines.export_engine import ExportEngine
 from core.skills.engines.gdt_engine import GDTEngine
@@ -215,18 +216,101 @@ class SkillManager:
         if not is_valid:
             raise ValueError(err_msg)
 
-        # Path Traversal & Injection Security Gate
+        # Path Traversal & Web Security Gate (recursive across tasks, steps, actions, branches & loops)
+        def _validate_actions_security(actions: Any) -> None:
+            if not isinstance(actions, list):
+                return
+            from core.web_use.security import (
+                _validate_allowlist_entries,
+                validate_loopback_cdp_url,
+                validate_profile_name,
+            )
+
+            for act in actions:
+                if not isinstance(act, dict):
+                    continue
+                act_type = str(act.get("action_type") or act.get("type") or "").upper()
+                if act_type == "TYPE_FILE_PATH":
+                    fp = str(act.get("file_path", "") or "")
+                    if fp:
+                        is_safe, _ = sanitize_safe_path(fp)
+                        if not is_safe:
+                            raise ValueError(
+                                f"Security error: Invalid path with directory traversal ('..') in action: '{fp}'"
+                            )
+                elif act_type == "WEB_UPLOAD_FILE":
+                    raw_paths: list[str] = []
+                    if isinstance(act.get("file_path"), str) and act["file_path"].strip():
+                        raw_paths.append(act["file_path"])
+                    raw_multi = act.get("file_paths")
+                    if isinstance(raw_multi, str) and raw_multi.strip():
+                        raw_paths.append(raw_multi)
+                    elif isinstance(raw_multi, list):
+                        raw_paths.extend(str(p) for p in raw_multi if isinstance(p, str) and p.strip())
+                    for fp in raw_paths:
+                        if ".." in fp or "\x00" in fp:
+                            raise ValueError(
+                                f"Security error: Invalid path with directory traversal ('..') in WEB_UPLOAD_FILE: '{fp}'"
+                            )
+                        if not (fp.strip().startswith("{") and fp.strip().endswith("}")) and (
+                            "/" in fp or "\\" in fp
+                        ):
+                            is_safe, _ = sanitize_safe_path(fp)
+                            if not is_safe:
+                                raise ValueError(
+                                    f"Security error: Unsafe path in WEB_UPLOAD_FILE: '{fp}'"
+                                )
+                elif act_type == "WEB_CONNECT":
+                    for boundary_key in ("cdp_url", "profile_name", "allowed_hosts"):
+                        bval = act.get(boundary_key)
+                        if isinstance(bval, str) and ("{" in bval or "}" in bval):
+                            raise ValueError(
+                                f"Security error: Placeholders are not permitted in WEB_CONNECT.{boundary_key}."
+                            )
+                        if isinstance(bval, list) and any(isinstance(x, str) and ("{" in x or "}" in x) for x in bval):
+                            raise ValueError(
+                                f"Security error: Placeholders are not permitted in WEB_CONNECT.{boundary_key}."
+                            )
+                    cdp_url = str(act.get("cdp_url") or "").strip()
+                    if cdp_url:
+                        try:
+                            validate_loopback_cdp_url(cdp_url)
+                        except Exception as e:
+                            raise ValueError(f"Security error: Invalid WEB_CONNECT.cdp_url: {e}") from e
+                    profile_name = str(act.get("profile_name") or "").strip()
+                    if profile_name:
+                        try:
+                            validate_profile_name(profile_name)
+                        except Exception as e:
+                            raise ValueError(f"Security error: Invalid WEB_CONNECT.profile_name: {e}") from e
+                    raw_hosts = act.get("allowed_hosts")
+                    if raw_hosts is not None:
+                        host_list = (
+                            [h.strip() for h in raw_hosts.split(",") if h.strip()]
+                            if isinstance(raw_hosts, str)
+                            else [str(h).strip() for h in raw_hosts if isinstance(h, str) and h.strip()]
+                            if isinstance(raw_hosts, list)
+                            else []
+                        )
+                        try:
+                            _validate_allowlist_entries(host_list)
+                        except Exception as e:
+                            raise ValueError(f"Security error: Invalid WEB_CONNECT.allowed_hosts: {e}") from e
+
+                for nested_key in ("then_actions", "else_actions", "actions"):
+                    if isinstance(act.get(nested_key), list):
+                        _validate_actions_security(act[nested_key])
+                on_err = act.get("on_error")
+                if isinstance(on_err, dict) and isinstance(on_err.get("fallback_action"), dict):
+                    _validate_actions_security([on_err["fallback_action"]])
+
         raw_tasks = skill_data.get("tasks", [])
         if isinstance(raw_tasks, list):
             for t in raw_tasks:
                 if isinstance(t, dict):
-                    for act in t.get("actions", []):
-                        if isinstance(act, dict) and act.get("action_type") == "TYPE_FILE_PATH":
-                            fp = str(act.get("file_path", "") or "")
-                            if fp:
-                                is_safe, _ = sanitize_safe_path(fp)
-                                if not is_safe:
-                                    raise ValueError(f"Security error: Invalid path with directory traversal ('..') in action: '{fp}'")
+                    _validate_actions_security(t.get("actions", []))
+        _validate_actions_security(skill_data.get("steps", []))
+        _validate_actions_security(skill_data.get("actions", []))
 
         clean_filename = self.sanitize_name(name)
         skill_data["name"] = name
@@ -410,9 +494,12 @@ class SkillManager:
 
             for root, _, files in os.walk(base_dir):
                 for f in files:
-                    if not f.endswith(".meta"):
-                        continue
-                    self._update_single_meta_file(os.path.join(root, f), old_name, new_name)
+                    if f == CASE_META_FILENAME:
+                        cascade_skill_rename_in_case_metadata(
+                            root, old_name, new_name, allowed_roots=[base_dir]
+                        )
+                    elif f.endswith(".meta"):
+                        self._update_single_meta_file(os.path.join(root, f), old_name, new_name)
         except Exception as e:
             logger.warning("[SkillManager] Could not cascade skill rename to case metadata: %s", e)
 

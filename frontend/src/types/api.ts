@@ -166,10 +166,17 @@ export interface SplitSubmitResponse {
 
 export interface SkillLocator {
   type?: string;
+  strategy?: string;
   prompt?: string;
   value?: string;
   target?: string;
+  name?: string;
+  exact?: boolean;
+  nth?: number;
+  frame?: string | string[];
+  control_type?: string;
   automation_id?: string;
+  rel_pos?: [number, number];
   offset?: [number, number];
   [key: string]: unknown;
 }
@@ -188,6 +195,10 @@ export interface SkillAction {
   duration_s?: number;
   delay_ms?: number;
   timeout_s?: number;
+  stable_ms?: number;
+  delta?: number;
+  question?: string;
+  verify_change?: boolean;
   is_secret?: boolean;
   on_error?: string | Record<string, unknown>;
   on_item_error?: string;
@@ -202,6 +213,25 @@ export interface SkillAction {
   script?: string;
   on_failure_action?: string;
   on_failure_skill?: string;
+  url?: string;
+  allowed_hosts?: string[] | string;
+  draft_only?: boolean;
+  forbidden_submit_terms?: string[];
+  mode?: string;
+  cdp_url?: string;
+  profile_name?: string;
+  channel?: string;
+  headless?: boolean;
+  file_paths?: string[] | string;
+  select_by?: string;
+  attribute?: string;
+  state?: string;
+  load_state?: string;
+  url_contains?: string;
+  clear?: boolean;
+  required?: boolean;
+  via_file_chooser?: boolean;
+  create_tab_if_missing?: boolean;
   _editing?: boolean;
   _revealed?: boolean;
   [key: string]: unknown;
@@ -232,7 +262,6 @@ export interface SkillDefinition {
   launch_skill_id?: string;
   executable_path?: string;
   maximize_window?: boolean;
-  recover_hung_process?: boolean;
   allowed_extensions?: string[] | string;
   split_multi_documents?: boolean;
   save_empty_pages?: boolean;

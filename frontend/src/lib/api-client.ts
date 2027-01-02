@@ -250,7 +250,7 @@ export const skillsApi = {
       status: string;
       cursor: [number, number];
       ocr_text: string;
-      locator: { type: string; prompt: string; offset: [number, number] };
+      locator: import("@/types/api").SkillLocator;
     }>("/api/skills/pick_element", {
       method: "POST",
       body: JSON.stringify({

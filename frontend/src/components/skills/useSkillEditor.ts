@@ -139,14 +139,38 @@ export function useSkillEditor() {
     if (draftSkill.type === "import") {
       payload.document_types = draftImportDocTypes;
     } else if (draftSkill.type === "export") {
+      const hasWebActions = flatSteps.some((s) =>
+        String(s.action_type || "").toUpperCase().startsWith("WEB_"),
+      );
+      const hasDesktopActions = flatSteps.some((s) =>
+        [
+          "FOCUS_WINDOW",
+          "CLICK",
+          "DOUBLE_CLICK",
+          "RIGHT_CLICK",
+          "TYPE_TEXT",
+          "TYPE_FILE_PATH",
+          "HOTKEY",
+        ].includes(String(s.action_type || "").toUpperCase()),
+      );
       const explicitWin = (draftSkill.target_window || "").trim();
       const firstFocusWin =
         flatSteps
           .find((s) => s.action_type === "FOCUS_WINDOW")
           ?.window_title?.trim() || "";
-      payload.target_window = explicitWin || firstFocusWin || "Remote Desktop*";
-      payload.rdp_path_prefix =
-        (draftSkill.rdp_path_prefix || "").trim() || "\\\\tsclient\\C";
+      if (hasWebActions && !hasDesktopActions) {
+        if (explicitWin) payload.target_window = explicitWin;
+        else delete payload.target_window;
+        if ((draftSkill.rdp_path_prefix || "").trim()) {
+          payload.rdp_path_prefix = (draftSkill.rdp_path_prefix || "").trim();
+        } else {
+          delete payload.rdp_path_prefix;
+        }
+      } else {
+        payload.target_window = explicitWin || firstFocusWin || "Remote Desktop*";
+        payload.rdp_path_prefix =
+          (draftSkill.rdp_path_prefix || "").trim() || "\\\\tsclient\\C";
+      }
       payload.document_types = draftAllowedDocTypes;
       payload.tasks = cleanedTasks;
       payload.steps = flatSteps;
@@ -362,8 +386,7 @@ export function useSkillEditor() {
                     ...a,
                     locator: {
                       ...(a.locator || {}),
-                      type: res.locator.type,
-                      prompt: res.locator.prompt,
+                      ...res.locator,
                       offset: res.locator.offset || [0, 0],
                     },
                   }
@@ -372,7 +395,9 @@ export function useSkillEditor() {
           };
         }),
       );
-      toast.success(`Picked element: "${res.locator.prompt}"`);
+      toast.success(
+        `Picked element: "${res.locator.prompt || res.locator.name || res.locator.automation_id || "Element"}"`,
+      );
     } catch (e) {
       toast.error(
         `Element pick failed: ${e instanceof Error ? e.message : "Error"}`,

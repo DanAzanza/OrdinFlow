@@ -209,7 +209,7 @@ def test_eval_edge_cases_and_fallbacks(monkeypatch):
 
     # 7. Default window exists fallback with mocked find_window_hwnd
     mock_find_hwnd = MagicMock(return_value=12345)
-    monkeypatch.setattr("core.skills.window_manager.find_window_hwnd", mock_find_hwnd)
+    monkeypatch.setattr("core.computer_use.window.find_window_hwnd", mock_find_hwnd)
     monkeypatch.setattr("core.skills.condition_evaluator.sys.platform", "win32")
     assert evaluate_condition({"type": "WINDOW_EXISTS", "target": "ActiveApp*"}, {}) is True
 

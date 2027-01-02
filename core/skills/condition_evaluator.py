@@ -349,6 +349,6 @@ def _default_window_exists(pattern: str) -> bool:
     """Checks if a top-level window matching the pattern exists on Windows."""
     if sys.platform != "win32" or not pattern:
         return False
-    from core.skills.window_manager import find_window_hwnd
+    from core.computer_use.window import find_window_hwnd
 
     return find_window_hwnd(pattern, require_visible=True) is not None

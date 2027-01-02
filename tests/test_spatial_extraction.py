@@ -280,7 +280,10 @@ def test_skill_executor_aborts_and_records_screenshot_on_locator_failure(tmp_pat
     executor = SkillExecutor(skill_manager=mgr)
 
     dummy_screen = Image.new("RGB", (200, 200), color="blue")
-    with patch("core.skills.grounder.SoMGrounder.capture_screen", return_value=dummy_screen):
+    from core.computer_use.models import CapturedFrame
+
+    dummy_frame = CapturedFrame(dummy_screen, 0, 0, 200, 200, 0.0)
+    with patch("core.computer_use.session.capture_window", return_value=dummy_frame):
         success = executor.execute_skill("test_rpa", {})
 
     # Execution must abort and return False immediately
