@@ -777,32 +777,41 @@ def test_allowed_roots_excludes_installation_directory_cwd(tmp_path):
 
 def test_skills_pick_element_delay_sanitization(client):
     """Verifies pick_element bounds delay_seconds and handles malformed floats gracefully."""
+    import threading
+    import time
     from unittest.mock import patch
 
+    main_tid = threading.get_ident()
+    real_sleep = time.sleep
+    recorded_delays: list[float] = []
+
+    def _scoped_sleep(secs: float) -> None:
+        if threading.get_ident() == main_tid:
+            recorded_delays.append(secs)
+        else:
+            real_sleep(secs)
+
     with (
-        patch("time.sleep") as mock_sleep,
+        patch("time.sleep", side_effect=_scoped_sleep),
         patch("routes.api.skills_api.capture_window", return_value=None),
         patch("routes.api.skills_api.capture_rect", return_value=None),
         patch("routes.api.skills_api.UIALocator.element_from_point", return_value=None),
     ):
         # Normal float
         client.post("/api/skills/pick_element", json={"delay_seconds": 1.5}, headers={"Host": "localhost"})
-        assert mock_sleep.call_count == 1
-        assert mock_sleep.call_args[0][0] == 1.5
+        assert recorded_delays == [1.5]
 
-        mock_sleep.reset_mock()
+        recorded_delays.clear()
         # Excessive float clamped to 5.0
         client.post("/api/skills/pick_element", json={"delay_seconds": 9999.0}, headers={"Host": "localhost"})
-        assert mock_sleep.call_count == 1
-        assert mock_sleep.call_args[0][0] == 5.0
+        assert recorded_delays == [5.0]
 
-        mock_sleep.reset_mock()
+        recorded_delays.clear()
         # Negative clamped to 0.0 (no sleep)
         client.post("/api/skills/pick_element", json={"delay_seconds": -5.0}, headers={"Host": "localhost"})
-        assert mock_sleep.call_count == 0
+        assert recorded_delays == []
 
-        mock_sleep.reset_mock()
+        recorded_delays.clear()
         # Malformed string defaults to 0.5 without 500 error
         client.post("/api/skills/pick_element", json={"delay_seconds": "invalid_number"}, headers={"Host": "localhost"})
-        assert mock_sleep.call_count == 1
-        assert mock_sleep.call_args[0][0] == 0.5
+        assert recorded_delays == [0.5]
