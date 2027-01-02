@@ -1,6 +1,5 @@
 """Cases & process folder API endpoints for DMS backend."""
 
-import json
 import logging
 import os
 import time
@@ -9,6 +8,14 @@ from typing import Any
 
 from flask import Blueprint, jsonify, request, send_file
 
+from core.case_metadata import (
+    build_case_file_meta_response,
+    load_case_metadata,
+    move_case_document,
+    remove_case_document,
+    update_case_fields,
+    upsert_case_document,
+)
 from core.skills import get_skill_manager
 from core.skills.case_router import extract_all_skill_document_types
 from core.utils import cleanup_empty_folder, safe_join_path, send_to_trash
@@ -77,6 +84,9 @@ def _build_case_folder_summary(
 
     files.sort()
 
+    target_base = DashboardState.config.target_base_dir if DashboardState.config else folder_abs_path
+    case_meta = load_case_metadata(folder_abs_path, allowed_roots=[target_base])
+
     folder_rel_posix = folder_rel_path.replace("\\", "/")
     folder_basename = os.path.basename(folder_abs_path)
     is_top_level = "/" not in folder_rel_posix
@@ -103,8 +113,16 @@ def _build_case_folder_summary(
 
     for fname in files:
         meta_fp = os.path.join(folder_abs_path, fname + ".meta")
-        f_meta: dict[str, Any] = load_meta_sidecar(meta_fp) or {}
-        f_doc_type = _extract_file_doc_type(fname, f_meta, delimiter)
+        legacy_meta = load_meta_sidecar(meta_fp)
+        fallback_dt = _extract_file_doc_type(fname, legacy_meta or {}, delimiter)
+        resolved = build_case_file_meta_response(
+            case_meta, fname, legacy_meta=legacy_meta, fallback_doc_type=fallback_dt
+        )
+        f_doc_type = (
+            str(resolved.get("document_type") or fallback_dt)
+            if resolved
+            else fallback_dt
+        )
 
         if f_doc_type != "UNKNOWN":
             for dt in f_doc_type.split("+"):
@@ -112,7 +130,7 @@ def _build_case_folder_summary(
                 if dt_clean:
                     doc_types_set.add(dt_clean)
 
-        raw_executed = f_meta.get("executed_skills", [])
+        raw_executed = resolved.get("executed_skills", []) if resolved else []
         executed_skills = [str(sid) for sid in raw_executed] if isinstance(raw_executed, list) else []
         for s_id in executed_skills:
             folder_executed_skills.add(s_id)
@@ -164,7 +182,9 @@ def api_cases():
     delimiter = getattr(DashboardState.config, "folder_delimiter", "--") or "--"
     skill_mgr = _get_skill_manager()
     export_skills = [
-        s for s in skill_mgr.list_skills() if s.get("type", "export") == "export" and s.get("enabled", True)
+        s
+        for s in skill_mgr.list_skills()
+        if s.get("type", "export") in ("export", "gdt", "gdt_export") and s.get("enabled", True)
     ]
 
     result: list[dict[str, Any]] = []
@@ -258,6 +278,10 @@ def api_cases_detail(folder_name: str):
     if not folder_path:
         return jsonify({"error": "Folder not found"}), 404
 
+    target_base = DashboardState.config.target_base_dir
+    delimiter = getattr(DashboardState.config, "folder_delimiter", "__") or "__"
+    case_meta = load_case_metadata(folder_path, allowed_roots=[target_base])
+
     files = []
     for f in sorted(os.listdir(folder_path)):
         fp = safe_join_path(folder_path, f)
@@ -273,31 +297,14 @@ def api_cases_detail(folder_name: str):
                 else ""
             )
 
-            meta_path = fp + ".meta"
-            meta_data: dict[str, Any] = {}
-            executed_skills: list[str] = []
-            doc_type = "UNKNOWN"
-
-            if os.path.exists(meta_path):
-                try:
-                    with open(meta_path, encoding="utf-8") as mf:
-                        loaded = json.load(mf)
-                        if isinstance(loaded, dict):
-                            meta_data = loaded
-                            executed_skills = loaded.get("executed_skills", [])
-                            doc_type = (
-                                loaded.get("Document")
-                                or loaded.get("Dokument")
-                                or loaded.get("document_type")
-                                or "UNKNOWN"
-                            )
-                except (json.JSONDecodeError, OSError) as e:
-                    logger.debug("Failed reading meta JSON for %s: %s", f, e)
-
-            if doc_type == "UNKNOWN" and "__" in f:
-                parts = f.split("__")
-                if len(parts) >= 2:
-                    doc_type = parts[0]
+            legacy_meta = load_meta_sidecar(fp)
+            fallback_dt = _extract_file_doc_type(f, legacy_meta or {}, delimiter)
+            resolved = build_case_file_meta_response(
+                case_meta, f, legacy_meta=legacy_meta, fallback_doc_type=fallback_dt
+            )
+            meta_data: dict[str, Any] = resolved if resolved is not None else {}
+            executed_skills = meta_data.get("executed_skills", [])
+            doc_type = str(meta_data.get("document_type") or fallback_dt)
 
             files.append(
                 {
@@ -340,17 +347,20 @@ def api_cases_edit(folder_name: str):
     merged_data.update(data)
     new_folder_name = _render_target_folder(merged_data)
 
+    target_base = DashboardState.config.target_base_dir
     if new_folder_name == folder_name:
+        update_case_fields(folder_path, data, allowed_roots=[target_base])
         return jsonify({"status": "ok", "folder": folder_name})
 
-    new_path = safe_join_path(DashboardState.config.target_base_dir, new_folder_name)
-    if not new_path or not _is_within_base(new_path, DashboardState.config.target_base_dir):
+    new_path = safe_join_path(target_base, new_folder_name)
+    if not new_path or not _is_within_base(new_path, target_base):
         return jsonify({"error": "Access denied"}), 403
     if os.path.exists(new_path):
         return jsonify({"error": "Target folder already exists"}), 409
 
     try:
         _safe_rename_dir(folder_path, new_path)
+        update_case_fields(new_path, data, allowed_roots=[target_base])
         logger.info("[Dashboard] Case folder metadata updated.")
         logger.debug("[Dashboard] Renamed folder: %s -> %s", folder_name, new_folder_name)
         return jsonify({"status": "ok", "folder": new_folder_name})
@@ -363,15 +373,23 @@ def api_cases_edit(folder_name: str):
 def api_file_meta_cases(folder: str, filename: str):
     if not DashboardState.config:
         return jsonify({"error": "Config not available"}), 503
-    filepath, err = _resolve_and_guard(os.path.join(folder, filename), DashboardState.config.target_base_dir)
+    target_base = DashboardState.config.target_base_dir
+    filepath, err = _resolve_and_guard(os.path.join(folder, filename), target_base)
     if err is not None:
         return err[0], err[1]
     if not filepath:
         return jsonify({"error": "File not found"}), 404
 
-    data = load_meta_sidecar(filepath)
-    if data is not None:
-        return jsonify(data)
+    folder_path = os.path.dirname(filepath)
+    case_meta = load_case_metadata(folder_path, allowed_roots=[target_base])
+    legacy_meta = load_meta_sidecar(filepath)
+    delimiter = getattr(DashboardState.config, "folder_delimiter", "__") or "__"
+    fallback_dt = _extract_file_doc_type(os.path.basename(filepath), legacy_meta or {}, delimiter)
+    resolved = build_case_file_meta_response(
+        case_meta, os.path.basename(filepath), legacy_meta=legacy_meta, fallback_doc_type=fallback_dt
+    )
+    if resolved is not None:
+        return jsonify(resolved)
     return jsonify({"error": "No meta file found"}), 404
 
 
@@ -411,15 +429,35 @@ def api_cases_edit_file(folder_name: str, filename: str):
         return jsonify({"error": "Access denied"}), 403
     os.makedirs(target_dir, exist_ok=True)
 
+    target_base = DashboardState.config.target_base_dir
+    allowed_roots = [target_base]
     ext = os.path.splitext(src_path)[1]
     target_filename = _render_target_filename(data, doc_type, ext)
-    target_filename, target_path = _deduplicate_filename(target_dir, target_filename)
+    candidate_path = os.path.join(target_dir, target_filename)
 
-    if os.path.abspath(src_path) == os.path.abspath(target_path):
-        return jsonify({"status": "ok"})
+    if os.path.abspath(src_path) == os.path.abspath(candidate_path):
+        upsert_case_document(
+            target_dir,
+            os.path.basename(src_path),
+            doc_type,
+            data,
+            allowed_roots=allowed_roots,
+        )
+        return jsonify({"status": "ok", "folder": new_folder_name, "file": os.path.basename(src_path)})
+
+    target_filename, target_path = _deduplicate_filename(target_dir, target_filename)
 
     try:
         safe_move_with_meta(src_path, target_path)
+        move_case_document(
+            os.path.dirname(src_path),
+            os.path.basename(src_path),
+            target_dir,
+            target_filename,
+            document_type=doc_type,
+            updated_fields=data,
+            allowed_roots=allowed_roots,
+        )
         logger.info("[Dashboard] Case file updated (doc_type=%s).", doc_type)
         logger.debug(
             "[Dashboard] Edited file: %s → %s/%s",
@@ -427,7 +465,7 @@ def api_cases_edit_file(folder_name: str, filename: str):
             new_folder_name,
             target_filename,
         )
-        cleanup_empty_folder(os.path.dirname(src_path), stop_at=DashboardState.config.target_base_dir)
+        cleanup_empty_folder(os.path.dirname(src_path), stop_at=target_base)
         return jsonify({"status": "ok", "folder": new_folder_name, "file": target_filename})
     except OSError as e:
         logger.error("[Dashboard] Failed to edit case file: %s", e, exc_info=True)
@@ -438,7 +476,8 @@ def api_cases_edit_file(folder_name: str, filename: str):
 def api_cases_delete_file(folder_name: str, filename: str):
     if not DashboardState.config:
         return jsonify({"error": "Config not available"}), 503
-    filepath, err = _resolve_and_guard(os.path.join(folder_name, filename), DashboardState.config.target_base_dir)
+    target_base = DashboardState.config.target_base_dir
+    filepath, err = _resolve_and_guard(os.path.join(folder_name, filename), target_base)
     if err is not None:
         return err[0], err[1]
     if not filepath:
@@ -447,7 +486,12 @@ def api_cases_delete_file(folder_name: str, filename: str):
     try:
         send_to_trash(filepath)
         _remove_meta_sidecar(filepath, use_trash=True)
-        cleanup_empty_folder(os.path.dirname(filepath), stop_at=DashboardState.config.target_base_dir)
+        remove_case_document(
+            os.path.dirname(filepath),
+            os.path.basename(filepath),
+            allowed_roots=[target_base],
+        )
+        cleanup_empty_folder(os.path.dirname(filepath), stop_at=target_base)
         logger.info("[Dashboard] Moved case file to trash.")
         logger.debug("[Dashboard] Moved file to trash: %s", filepath)
         return jsonify({"status": "ok"})

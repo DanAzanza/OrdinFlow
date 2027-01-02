@@ -544,7 +544,17 @@ def cleanup_empty_folder(folder_path: str, stop_at: str | None = None) -> None:
             break
         try:
             entries = list(cur_p.iterdir())
-            doc_files = [f for f in entries if not f.name.lower().endswith(".meta") and f.name.lower() != "desktop.ini"]
+            def _is_auxiliary(entry: Path) -> bool:
+                if not entry.is_file():
+                    return False
+                lower = entry.name.lower()
+                return (
+                    lower.endswith(".meta")
+                    or lower in {"desktop.ini", ".case.json", ".approved"}
+                    or lower.startswith(".case.json.")
+                )
+
+            doc_files = [f for f in entries if not _is_auxiliary(f)]
             if not doc_files:
                 for f in entries:
                     try:

@@ -13,6 +13,7 @@ from core.skills import (
     get_skill_queue_manager,
 )
 from core.skills.engines.export_engine import ExportEngine
+from core.skills.engines.gdt_engine import GDTEngine
 from routes.state import DashboardState
 
 skills_queue_api_bp = Blueprint("api_skills_queue", __name__)
@@ -151,7 +152,7 @@ def get_skill_pending_cases(skill_id: str):
     target_base = DashboardState.config.target_base_dir if DashboardState.config else "./Cases"
     extractor = DashboardState.processor.llm_extractor if DashboardState.processor else None
     engine = _get_skill_manager().get_skill_engine(skill_id, vision_extractor=extractor)
-    if isinstance(engine, ExportEngine):
+    if isinstance(engine, (ExportEngine, GDTEngine)):
         pending = engine.find_pending_cases(target_base)
     else:
         pending = []
@@ -164,7 +165,7 @@ def run_skill_batch(skill_id: str):
     target_base = DashboardState.config.target_base_dir if DashboardState.config else "./Cases"
     extractor = DashboardState.processor.llm_extractor if DashboardState.processor else None
     engine = _get_skill_manager().get_skill_engine(skill_id, vision_extractor=extractor)
-    if not isinstance(engine, ExportEngine):
+    if not isinstance(engine, (ExportEngine, GDTEngine)):
         return jsonify({"error": "Batch case run only supported for export skills"}), 400
 
     pending = engine.find_pending_cases(target_base)

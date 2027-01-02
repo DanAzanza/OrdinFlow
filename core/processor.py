@@ -3,6 +3,7 @@ OrdinFlow — Document Processor Orchestrator Module
 Lean main orchestrator for classification, extraction, routing, and thread lifecycle control.
 """
 
+import copy
 import gc
 import logging
 import os
@@ -205,12 +206,15 @@ class DocumentProcessor:
         target_filename: str,
         extracted: dict[str, Any],
         keep_source: bool,
+        raw_extracted: dict[str, Any] | None = None,
+        doc_type: str = "UNKNOWN",
     ) -> bool:
         """Transfers file to destination, writes sidecar metadata, and rolls back on failure."""
+        effective_case_data = raw_extracted if raw_extracted is not None else extracted
         if keep_source:
             target_fp = self._copy_file(filepath, target_dir, target_filename)
             marked = self.file_service.mark_as_processed(
-                filepath, extracted=extracted, routed_paths=[target_fp]
+                filepath, extracted=effective_case_data, routed_paths=[target_fp]
             )
             if not marked:
                 try:
@@ -218,11 +222,17 @@ class DocumentProcessor:
                         os.remove(target_fp)
                 except OSError:
                     pass
-                self._mark_for_review(filepath, "Failed to write processed .meta sidecar", extracted)
+                self._mark_for_review(filepath, "Failed to write processed .meta sidecar", effective_case_data)
                 return False
+            self.file_service._persist_case_doc_safe(
+                target_dir, os.path.basename(target_fp), doc_type, effective_case_data
+            )
             return True
         else:
-            self._move_and_compress_file(filepath, target_dir, target_filename)
+            target_fp = self._move_and_compress_file(filepath, target_dir, target_filename)
+            self.file_service._persist_case_doc_safe(
+                target_dir, os.path.basename(target_fp), doc_type, effective_case_data
+            )
             return True
 
     def _mark_for_review(
@@ -409,6 +419,7 @@ class DocumentProcessor:
             is_valid, reason = False, "No data extracted"
             matched_type = ""
             raw_doc_type = ""
+            raw_extracted: dict[str, Any] | None = None
 
             if extracted:
                 raw_doc_type = clean_path_component(extracted.get("Document", ""))
@@ -470,6 +481,7 @@ class DocumentProcessor:
                         f"[*] Dependent document '{filename}' has no fresh parent context in '{curr_dir}'. Routing independently."
                     )
 
+                raw_extracted = copy.deepcopy(extracted)
                 for k, v in list(extracted.items()):
                     if isinstance(v, str) and not is_missing_value(v):
                         extracted[k] = clean_path_component(v).strip()
@@ -508,6 +520,7 @@ class DocumentProcessor:
                     return td, tf
 
                 keep_source = bool(getattr(self.config, "keep_inbox_files", False))
+                resolved_doc_type = matched_type if matched_type else raw_doc_type
                 page_results = extracted.get("page_results", [])
                 non_empty_doc_results = [
                     pr for pr in page_results if pr.get("Document", "").upper() not in ("LEER", "BLANK")
@@ -516,7 +529,7 @@ class DocumentProcessor:
                     success = self.file_service.split_multi_page_pdf(
                         filepath=filepath,
                         page_results=page_results,
-                        extracted_base=extracted,
+                        extracted_base=raw_extracted or extracted,
                         find_doc_type_cfg_fn=self.llm_extractor.find_doc_type_config,
                         optional_fields=optional_fields,
                         save_empty_pages=save_empty_pages,
@@ -528,7 +541,13 @@ class DocumentProcessor:
                             return False
                         target_dir, target_filename = _route_single_file()
                         if not self._transfer_and_mark_routed_file(
-                            filepath, target_dir, target_filename, extracted, keep_source
+                            filepath,
+                            target_dir,
+                            target_filename,
+                            extracted,
+                            keep_source,
+                            raw_extracted=raw_extracted,
+                            doc_type=resolved_doc_type,
                         ):
                             _record_stat("failed", time.time() - start_time)
                             return False
@@ -557,7 +576,12 @@ class DocumentProcessor:
                     if self.can_split_pdf and doc_len > 0 and len(kept_pages) < doc_len:
                         logger.info(f"[*] Saving PDF without empty pages. Keeping pages {kept_pages} of {doc_len}.")
                         saved_path = self.file_service.save_filtered_pdf(
-                            filepath, target_filepath, kept_pages, keep_source=keep_source
+                            filepath,
+                            target_filepath,
+                            kept_pages,
+                            keep_source=keep_source,
+                            extracted=raw_extracted or extracted,
+                            doc_type=resolved_doc_type,
                         )
                         if not saved_path:
                             logger.warning(
@@ -565,13 +589,25 @@ class DocumentProcessor:
                                 filename,
                             )
                             if not self._transfer_and_mark_routed_file(
-                                filepath, target_dir, target_filename, extracted, keep_source
+                                filepath,
+                                target_dir,
+                                target_filename,
+                                extracted,
+                                keep_source,
+                                raw_extracted=raw_extracted,
+                                doc_type=resolved_doc_type,
                             ):
                                 _record_stat("failed", time.time() - start_time)
                                 return False
                     else:
                         if not self._transfer_and_mark_routed_file(
-                            filepath, target_dir, target_filename, extracted, keep_source
+                            filepath,
+                            target_dir,
+                            target_filename,
+                            extracted,
+                            keep_source,
+                            raw_extracted=raw_extracted,
+                            doc_type=resolved_doc_type,
                         ):
                             _record_stat("failed", time.time() - start_time)
                             return False

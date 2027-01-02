@@ -11,6 +11,13 @@ try:
 except ImportError:
     fitz = None
 
+from core.case_metadata import (
+    extract_fields_from_legacy_meta,
+    load_case_metadata,
+    merge_fields,
+    remove_case_document,
+    upsert_case_document,
+)
 from core.utils import cleanup_empty_folder, safe_join_path
 from routes.api.document_helpers import (
     _deduplicate_filename,
@@ -19,6 +26,7 @@ from routes.api.document_helpers import (
     _render_target_filename,
     _render_target_folder,
     _resolve_and_guard,
+    load_meta_sidecar,
 )
 from routes.state import DashboardState
 
@@ -133,6 +141,57 @@ def _slice_or_move_document(
     return {"folder": target_folder, "file": target_filename}
 
 
+def _extract_section_doc_type(doc_sec: dict[str, Any]) -> str:
+    return str(
+        doc_sec.get("document")
+        or doc_sec.get("Document")
+        or doc_sec.get("dokument")
+        or doc_sec.get("Dokument")
+        or "Document"
+    ).strip()
+
+
+def _load_prior_split_context(
+    context: str,
+    src_path: str,
+    filename: str,
+    target_base: str,
+) -> tuple[dict[str, Any], list[str], dict[str, Any]]:
+    """Loads prior fields and (for cases context) execution state before splitting/moving."""
+    legacy_meta = load_meta_sidecar(src_path)
+    prior_fields = extract_fields_from_legacy_meta(legacy_meta)
+    prior_skills: list[str] = []
+    prior_history: dict[str, Any] = {}
+    if isinstance(legacy_meta, dict) and context == "cases":
+        raw_sk = legacy_meta.get("executed_skills")
+        if isinstance(raw_sk, list):
+            prior_skills = [str(s) for s in raw_sk]
+        raw_hist = legacy_meta.get("skill_execution_history")
+        if isinstance(raw_hist, dict):
+            prior_history = dict(raw_hist)
+
+    if context == "cases":
+        src_folder = os.path.dirname(src_path)
+        case_meta = load_case_metadata(src_folder, allowed_roots=[target_base])
+        if case_meta:
+            docs_map = case_meta.get("documents", {})
+            other_docs = [k for k in docs_map if k != filename] if isinstance(docs_map, dict) else []
+            # Only inherit case-level fields when the source folder has no other documents
+            # to prevent leaking another patient's metadata during split/move.
+            if not other_docs:
+                prior_fields = merge_fields(case_meta.get("fields"), prior_fields)
+            doc_entry = docs_map.get(filename) if isinstance(docs_map, dict) else None
+            if isinstance(doc_entry, dict):
+                prior_fields = merge_fields(prior_fields, doc_entry.get("fields"))
+                for sk in doc_entry.get("executed_skills", []):
+                    if sk not in prior_skills:
+                        prior_skills.append(sk)
+                for sk, ts in doc_entry.get("skill_execution_history", {}).items():
+                    if sk not in prior_history or ts > prior_history[sk]:
+                        prior_history[sk] = ts
+    return prior_fields, prior_skills, prior_history
+
+
 @split_api_bp.route("/api/split_inspector/submit", methods=["POST"])
 def api_split_inspector_submit():
     if not DashboardState.config:
@@ -204,7 +263,15 @@ def api_split_inspector_submit():
             DashboardState.processor.processing_files.discard(src_path)
 
     processed_results: list[dict[str, str]] = []
+    routed_meta_updates: list[tuple[str, str, str, dict[str, Any]]] = []
     is_multi_doc = len(documents_input) > 1
+    target_base = DashboardState.config.target_base_dir
+    allowed_roots = [target_base]
+
+    prior_fields, prior_skills, prior_history = _load_prior_split_context(
+        context=context, src_path=src_path, filename=filename, target_base=target_base
+    )
+    carry_skills = (context == "cases") and (not is_multi_doc)
 
     keep_inbox = bool(getattr(DashboardState.config, "keep_inbox_files", False))
     keep_source = context == "inbox" and keep_inbox
@@ -223,6 +290,11 @@ def api_split_inspector_submit():
                     keep_source=keep_source,
                 )
                 processed_results.append(res)
+                out_dir = safe_join_path(target_base, res["folder"])
+                if out_dir:
+                    sec_type = _extract_section_doc_type(doc_sec)
+                    sec_fields = merge_fields(prior_fields, doc_sec)
+                    routed_meta_updates.append((out_dir, res["file"], sec_type, sec_fields))
         finally:
             if pdf_doc:
                 pdf_doc.close()
@@ -234,11 +306,39 @@ def api_split_inspector_submit():
             except OSError as e:
                 logger.debug("Could not remove src_path %s: %s", src_path, e)
 
-        if context == "cases" and folder:
-            cleanup_empty_folder(
-                os.path.join(DashboardState.config.target_base_dir, folder),
-                stop_at=DashboardState.config.target_base_dir,
+        all_upserts_ok = True
+        for out_dir, out_file, sec_type, sec_fields in routed_meta_updates:
+            ok = upsert_case_document(
+                out_dir,
+                out_file,
+                sec_type,
+                sec_fields,
+                executed_skills=prior_skills if carry_skills else None,
+                skill_execution_history=prior_history if carry_skills else None,
+                allowed_roots=allowed_roots,
             )
+            if not ok:
+                all_upserts_ok = False
+                logger.warning("[Dashboard] Failed updating target .case.json for '%s'.", out_file)
+
+        if context == "cases" and folder:
+            src_folder_abs = os.path.abspath(os.path.dirname(src_path))
+            kept_same_entry = any(
+                os.path.abspath(out_dir) == src_folder_abs and out_file == filename
+                for out_dir, out_file, _, _ in routed_meta_updates
+            )
+            if all_upserts_ok and not kept_same_entry:
+                remove_case_document(src_folder_abs, filename, allowed_roots=allowed_roots)
+            elif not all_upserts_ok and not kept_same_entry:
+                logger.warning(
+                    "[Dashboard] Preserving source entry '%s' in .case.json because target metadata write failed.",
+                    filename,
+                )
+            if all_upserts_ok:
+                cleanup_empty_folder(
+                    os.path.join(target_base, folder),
+                    stop_at=target_base,
+                )
 
         logger.info(
             "[Dashboard] Inspector submit (%s): %s -> %d document(s) processed.",

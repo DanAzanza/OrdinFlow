@@ -123,9 +123,18 @@ def test_universal_document_router_custom_schema(tmp_path):
     assert success
     expected_folder = tmp_path / "target" / "Konditorei__Torten"
     assert expected_folder.exists()
-    files_in_folder = os.listdir(expected_folder)
+    files_in_folder = [f for f in os.listdir(expected_folder) if not f.startswith(".")]
     assert len(files_in_folder) == 1
     assert "Kuchen__Schwarzwälder Kirsch__45min.pdf" in files_in_folder[0]
+    case_meta_path = expected_folder / ".case.json"
+    assert case_meta_path.is_file()
+    import json
+
+    meta = json.loads(case_meta_path.read_text(encoding="utf-8"))
+    assert meta["schema_version"] == 1
+    assert meta["fields"]["Rezeptname"] == "Schwarzwälder Kirsch"
+    assert meta["fields"]["Backzeit"] == "45"
+    assert meta["fields"]["Kategorie"] == "Torten"
 
 
 def test_universal_document_router_custom_schema_custom_delimiter(tmp_path):
@@ -162,9 +171,16 @@ def test_universal_document_router_custom_schema_custom_delimiter(tmp_path):
     assert success
     expected_folder = tmp_path / "target" / "Konditorei++Rührkuchen++Marmorkuchen"
     assert expected_folder.exists()
-    files_in_folder = os.listdir(expected_folder)
+    files_in_folder = [f for f in os.listdir(expected_folder) if not f.startswith(".")]
     assert len(files_in_folder) == 1
     assert "Kuchen++Marmorkuchen++50min.pdf" in files_in_folder[0]
+    case_meta_path = expected_folder / ".case.json"
+    assert case_meta_path.is_file()
+    import json
+
+    meta = json.loads(case_meta_path.read_text(encoding="utf-8"))
+    assert meta["fields"]["Rezeptname"] == "Marmorkuchen"
+    assert meta["fields"]["Backzeit"] == "50"
 
 
 def test_optional_fields_in_folder_template(tmp_path):

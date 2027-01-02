@@ -9,10 +9,59 @@ from pathlib import Path, PurePath, PureWindowsPath
 import time
 from typing import Any
 
+from core.case_metadata import (
+    CASE_META_FILENAME,
+    build_case_file_meta_response,
+    build_export_context,
+    extract_doc_type_from_legacy_meta,
+    load_case_metadata,
+    mark_case_skill_executed,
+    merge_fields,
+)
 from core.routing import parse_folder_name
 from core.utils import clean_path_component, is_within_allowed_roots, sanitize_safe_path
 
 logger = logging.getLogger(__name__)
+
+
+def _read_legacy_meta(meta_path: Path) -> dict[str, Any] | None:
+    if not meta_path.is_file():
+        return None
+    try:
+        with meta_path.open("r", encoding="utf-8") as f:
+            loaded = json.load(f)
+            return loaded if isinstance(loaded, dict) else None
+    except (json.JSONDecodeError, OSError):
+        return None
+
+
+def _infer_doc_type_from_filename(fname: str, delimiter: str) -> str:
+    if delimiter and delimiter in fname:
+        parts = fname.split(delimiter)
+        if parts and parts[0]:
+            return parts[0]
+    if "__" in fname:
+        parts = fname.split("__")
+        if parts and parts[0]:
+            return parts[0]
+    return "UNKNOWN"
+
+
+def collect_case_fields(
+    folder_path: str,
+    matching_files: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Collects merged case-level fields from `.case.json`, or legacy `.pdf.meta` files."""
+    case_meta = load_case_metadata(folder_path)
+    merged: dict[str, Any] = {}
+    if case_meta and isinstance(case_meta.get("fields"), dict):
+        merged = merge_fields(merged, case_meta["fields"])
+    if not merged and matching_files:
+        for mf in matching_files:
+            doc_fields = mf.get("fields")
+            if isinstance(doc_fields, dict):
+                merged = merge_fields(merged, doc_fields)
+    return merged
 
 
 def filter_matching_files(
@@ -43,40 +92,35 @@ def filter_matching_files(
     except OSError:
         return matching_files
 
+    case_meta = load_case_metadata(folder_p)
+    case_fields = dict(case_meta.get("fields", {})) if case_meta else {}
+
     for entry in entries:
         if entry.is_file() and entry.name.lower().endswith(".pdf"):
             fname = entry.name
             full_path = str(entry)
-            meta_path = Path(str(entry) + ".meta")
-            doc_type = "UNKNOWN"
-            meta_data: dict[str, Any] = {}
+            legacy_meta = _read_legacy_meta(Path(str(entry) + ".meta"))
+            fallback_dt = _infer_doc_type_from_filename(fname, delimiter)
+            resolved = build_case_file_meta_response(
+                case_meta, fname, legacy_meta=legacy_meta, fallback_doc_type=fallback_dt
+            )
 
-            if meta_path.is_file():
-                try:
-                    with meta_path.open("r", encoding="utf-8") as f:
-                        loaded = json.load(f)
-                        if isinstance(loaded, dict):
-                            meta_data = loaded
-                            doc_type = (
-                                loaded.get("Document")
-                                or loaded.get("Dokument")
-                                or loaded.get("document_type")
-                                or "UNKNOWN"
-                            )
-                except (json.JSONDecodeError, OSError):
-                    pass
+            if resolved is not None:
+                doc_type = str(resolved.get("document_type") or fallback_dt)
+                doc_fields = dict(resolved.get("fields") or {})
+                executed_skills = resolved.get("executed_skills", [])
+                if not isinstance(executed_skills, list):
+                    executed_skills = []
+                meta_payload = dict(doc_fields)
+                if doc_type != "UNKNOWN":
+                    meta_payload["Document"] = doc_type
+                meta_payload["executed_skills"] = list(executed_skills)
+            else:
+                doc_type = fallback_dt
+                doc_fields = {}
+                executed_skills = []
+                meta_payload = {}
 
-            if doc_type == "UNKNOWN":
-                if delimiter and delimiter in fname:
-                    parts = fname.split(delimiter)
-                    if len(parts) >= 1 and parts[0]:
-                        doc_type = parts[0]
-                elif "__" in fname:
-                    parts = fname.split("__")
-                    if len(parts) >= 1 and parts[0]:
-                        doc_type = parts[0]
-
-            is_match = False
             if allowed_types_clean is None:
                 is_match = True
             else:
@@ -84,15 +128,14 @@ def filter_matching_files(
                 is_match = any(st in allowed_types_clean for st in doc_subtypes)
 
             if is_match:
-                executed_skills = meta_data.get("executed_skills", [])
-                if not isinstance(executed_skills, list):
-                    executed_skills = []
                 matching_files.append(
                     {
                         "filename": fname,
                         "fullpath": full_path,
                         "document_type": doc_type,
-                        "meta": meta_data,
+                        "fields": doc_fields,
+                        "case_fields": case_fields,
+                        "meta": meta_payload,
                         "executed_skills": executed_skills,
                     }
                 )
@@ -181,11 +224,13 @@ def find_pending_cases(
         unprocessed_files = [f for f in matching if skill_id not in f.get("executed_skills", [])]
 
         if unprocessed_files:
-            parsed_meta = extract_folder_metadata(
+            folder_meta = extract_folder_metadata(
                 folder_name,
                 folder_structure=folder_structure,
                 delimiter=delimiter,
             )
+            case_fields = collect_case_fields(folder_path, matching)
+            parsed_meta = build_export_context(folder_meta, case_fields=case_fields)
 
             pending_cases.append(
                 {
@@ -193,6 +238,7 @@ def find_pending_cases(
                     "folder_path": folder_path,
                     "matching_files": unprocessed_files,
                     "unprocessed_count": len(unprocessed_files),
+                    "case_fields": case_fields,
                     "parsed_metadata": parsed_meta,
                 }
             )
@@ -207,7 +253,9 @@ def extract_all_skill_document_types(skill_def: dict[str, Any]) -> list[str]:
 
     collected: list[str] = []
     top_types = skill_def.get("document_types") or skill_def.get("suggested_document_types") or []
-    if isinstance(top_types, list):
+    if isinstance(top_types, dict):
+        collected.extend([str(k).strip() for k in top_types.keys() if str(k).strip()])
+    elif isinstance(top_types, list):
         collected.extend([str(t).strip() for t in top_types if str(t).strip()])
     elif isinstance(top_types, str) and top_types.strip():
         collected.append(top_types.strip())
@@ -253,7 +301,7 @@ def extract_all_skill_document_types(skill_def: dict[str, Any]) -> list[str]:
 
 
 def mark_file_skill_executed(filepath: str, skill_id: str) -> bool:
-    """Updates the .meta sidecar file with the executed skill ID and timestamp using atomic file replacement."""
+    """Marks a file as executed in `.case.json` when present, else falls back to legacy `.pdf.meta`."""
     if not filepath or not isinstance(filepath, str):
         return False
     is_safe, clean_fp = sanitize_safe_path(filepath)
@@ -261,14 +309,39 @@ def mark_file_skill_executed(filepath: str, skill_id: str) -> bool:
         return False
 
     fp = Path(clean_fp).resolve()
+    case_meta_p = fp.parent / CASE_META_FILENAME
     meta_p = Path(str(fp) + ".meta")
-    data: dict[str, Any] = {}
-    if meta_p.is_file():
-        try:
-            with meta_p.open("r", encoding="utf-8") as f:
-                data = json.load(f) or {}
-        except (json.JSONDecodeError, OSError):
-            data = {}
+
+    if case_meta_p.is_file():
+        legacy = _read_legacy_meta(meta_p)
+        seed_skills: list[str] | None = None
+        seed_history: dict[str, Any] | None = None
+        legacy_doc_type: str | None = None
+        if legacy is not None:
+            raw_sk = legacy.get("executed_skills")
+            if isinstance(raw_sk, list):
+                seed_skills = [str(s) for s in raw_sk]
+            raw_hist = legacy.get("skill_execution_history")
+            if isinstance(raw_hist, dict):
+                seed_history = dict(raw_hist)
+            dt = extract_doc_type_from_legacy_meta(legacy)
+            if dt != "UNKNOWN":
+                legacy_doc_type = dt
+        ok = mark_case_skill_executed(
+            fp.parent,
+            fp.name,
+            skill_id,
+            seed_executed_skills=seed_skills,
+            seed_history=seed_history,
+            document_type=legacy_doc_type,
+        )
+        if ok:
+            logger.info("[CaseRouter] Marked '%s' as executed by '%s' in %s", filepath, skill_id, CASE_META_FILENAME)
+        return ok
+
+    data: dict[str, Any] = _read_legacy_meta(meta_p) or {}
+    if meta_p.is_file() and not data:
+        data = {}
 
     executed = data.get("executed_skills", [])
     if not isinstance(executed, list):

@@ -6,6 +6,7 @@ fail-fast variable validation, and UTF-8 encoding support.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -18,11 +19,50 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from core.case_metadata import CASE_META_FILENAME
 from core.skills.exceptions import SkillActionError
 from core.skills.models import TaskProgress
-from core.utils import is_within_allowed_roots, sanitize_safe_path
+from core.utils import is_within_allowed_roots, is_within_base, sanitize_safe_path
 
 logger = logging.getLogger(__name__)
+
+
+def _strip_nulls(value: Any) -> Any:
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, list):
+        return [_strip_nulls(item) for item in value]
+    if isinstance(value, Mapping):
+        return {k: _strip_nulls(val) for k, val in value.items()}
+    return value
+
+
+def _resolve_case_meta_path(context: Mapping[str, Any]) -> Path | None:
+    """Resolves a non-symlinked `.case.json` inside `allowed_roots` from context."""
+    candidates: list[str] = []
+    raw_folder = context.get("folder_path")
+    if isinstance(raw_folder, str) and raw_folder.strip():
+        candidates.append(raw_folder.strip())
+    raw_doc = context.get("document_fullpath")
+    if isinstance(raw_doc, str) and raw_doc.strip():
+        candidates.append(str(Path(raw_doc.strip()).parent))
+
+    for raw_dir in candidates:
+        is_safe, clean_dir = sanitize_safe_path(raw_dir)
+        if not is_safe or not clean_dir or not is_within_allowed_roots(clean_dir):
+            continue
+        folder_p = Path(clean_dir).resolve()
+        meta_path = folder_p / CASE_META_FILENAME
+        try:
+            if meta_path.is_symlink() or not meta_path.is_file():
+                continue
+            resolved_meta = meta_path.resolve()
+            if not is_within_base(resolved_meta, folder_p) or not is_within_allowed_roots(resolved_meta):
+                continue
+            return resolved_meta
+        except OSError:
+            continue
+    return None
 
 
 def execute_script_step(
@@ -68,10 +108,20 @@ def execute_script_step(
     # 1. Prepare safe process environment variables (cap at 8192 chars for Windows environment block safety)
     proc_env = dict(os.environ)
     for k, v in context.items():
+        clean_k = re.sub(r"[^A-Za-z0-9_]", "_", str(k)).upper()
         if isinstance(v, (str, int, float, bool)):
-            clean_k = re.sub(r"[^A-Za-z0-9_]", "_", str(k)).upper()
             val_str = str(resolved_doc if k == "document_fullpath" and resolved_doc else v)
             proc_env[f"ORDINFLOW_{clean_k}"] = val_str.replace("\x00", "")[:8192]
+        elif isinstance(v, list):
+            try:
+                list_json = json.dumps(_strip_nulls(v), ensure_ascii=False, separators=(",", ":"))
+                proc_env[f"ORDINFLOW_{clean_k}"] = list_json.replace("\x00", "")[:8192]
+            except (TypeError, ValueError):
+                logger.debug("[ScriptRunner] Skipped non-serializable list context field %r.", k)
+
+    case_meta_path = _resolve_case_meta_path(context)
+    if case_meta_path is not None:
+        proc_env["ORDINFLOW_CASE_META_PATH"] = str(case_meta_path).replace("\x00", "")[:8192]
 
     if shell_type in ("cmd", "bat"):
         err_msg = (

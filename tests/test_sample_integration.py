@@ -125,6 +125,18 @@ def test_split_multipage_cake_recipes(sample_sandbox):
     meta_files = list(cases_dir.rglob("*.meta"))
     assert len(meta_files) == 0
 
+    # Verify .case.json was persisted in each target folder with rich recipe metadata
+    from core.case_metadata import CASE_META_FILENAME, load_case_metadata
+
+    for pdf_path in split_pdfs:
+        case_meta = load_case_metadata(pdf_path.parent, allowed_roots=[cases_dir])
+        assert case_meta is not None, f"Expected {CASE_META_FILENAME} in {pdf_path.parent}"
+        assert pdf_path.name in case_meta["documents"]
+        doc_fields = case_meta["documents"][pdf_path.name]["fields"]
+        assert "RecipeName" in doc_fields
+        assert "Category" in doc_fields
+        assert "BakeTime" in doc_fields
+
 
 @pytest.mark.integration
 def test_split_multipage_incomplete_coverage_aborts(sample_sandbox):
@@ -233,6 +245,210 @@ def test_cake_recipe_skill_ingestion_and_routing(sample_sandbox):
     # Verify routed file is valid PDF
     with fitz.open(str(expected_file)) as doc:
         assert len(doc) == 1
+
+    # Verify rich extra fields persisted in .case.json and zero .meta files exist in Cases/
+    from core.case_metadata import load_case_metadata
+    from core.skills.engines.export_engine import ExportEngine
+    from core.skills.script_runner import execute_script_step
+
+    assert list(cases_dir.rglob("*.meta")) == []
+    case_meta = load_case_metadata(expected_folder, allowed_roots=[cases_dir])
+    assert case_meta is not None
+    assert case_meta["fields"]["BakeTemperature"] == "175 °C / 350 °F"
+    assert case_meta["fields"]["Portions"] == "12 slices"
+    assert case_meta["fields"]["Chef"] == "Master Pastry Chef Stefan Weber"
+    assert case_meta["fields"]["Date"] == "March 15, 2026"
+
+    # Verify Case-Centric ExportEngine exposes all rich fields to FOR_EACH_DOCUMENT + script_runner
+    import sys
+
+    (expected_folder / ".approved").write_text("approved", encoding="utf-8")
+    out_json = expected_folder / "captured_env.txt"
+    shell_name = "bash" if sys.platform != "win32" else "powershell"
+    captured_ctx: dict = {}
+
+    class CaptureCaseEngine(ExportEngine):
+        def execute_steps(self, context, reporter=None, depth=0):
+            captured_ctx.update(context)
+            return super().execute_steps(context, reporter=reporter, depth=depth)
+
+    export_skill = {
+        "id": "cake_export_check",
+        "name": "Cake Export Check",
+        "type": "export",
+        "tasks": [
+            {
+                "id": "t1",
+                "actions": [
+                    {
+                        "id": "loop1",
+                        "action_type": "FOR_EACH_DOCUMENT",
+                        "document_types": ["CakeRecipe"],
+                        "actions": [{"id": "noop", "action_type": "SET_VARIABLE", "variable": "seen", "value": "1"}],
+                    }
+                ],
+            }
+        ],
+    }
+    from core.state import DashboardState
+
+    orig_cfg = DashboardState.config
+    DashboardState.config = config
+    try:
+        export_engine = CaptureCaseEngine(export_skill)
+        assert export_engine.execute_skill_for_folder(str(expected_folder)) is True
+        assert captured_ctx["Chef"] == "Master Pastry Chef Stefan Weber"
+        assert captured_ctx["Portions"] == "12 slices"
+        assert captured_ctx["BakeTemperature"] == "175 °C / 350 °F"
+
+        # Verify script_runner receives ORDINFLOW_* env vars from the case context
+        py_bin = f'& "{sys.executable}"' if shell_name == "powershell" else f'"{sys.executable}"'
+        script_snippet = (
+            "import os, pathlib; "
+            f"pathlib.Path(r'{out_json}').write_text("
+            "os.environ['ORDINFLOW_CHEF'] + '|' + os.environ['ORDINFLOW_PORTIONS'], encoding='utf-8')"
+        )
+        assert execute_script_step(
+            step={
+                "id": "env_check",
+                "shell": shell_name,
+                "command": f'{py_bin} -c "{script_snippet}"',
+            },
+            context=captured_ctx,
+            substitute_fn=lambda t, c: t,
+        )
+        assert out_json.read_text(encoding="utf-8") == "Master Pastry Chef Stefan Weber|12 slices"
+
+        # Executed skill recorded in .case.json, zero .pdf.meta created
+        updated_meta = load_case_metadata(expected_folder, allowed_roots=[cases_dir])
+        assert updated_meta is not None
+        assert "cake_export_check" in updated_meta["documents"][expected_file.name]["executed_skills"]
+        assert list(cases_dir.rglob("*.meta")) == []
+    finally:
+        DashboardState.config = orig_cfg
+
+
+@pytest.mark.integration
+def test_sample_pdf_consolidation_and_gdt_export_end_to_end(sample_sandbox):
+    """Tests real sample PDF routing, folder consolidation, and GDTEngine batch export via .case.json."""
+    _, config, inbox_dir, cases_dir, _ = sample_sandbox
+    config.folder_structure = ["{Datum}", "{Nachname}", "{Vorname}"]
+    config.match_folder_by = ["Nachname", "Vorname"]
+    config.folder_delimiter = "__"
+    config.document_types = {
+        "Arztbrief": {
+            "extraction_fields": {
+                "Datum": "Date",
+                "Nachname": "Last name",
+                "Vorname": "First name",
+                "PatientID": "Patient ID",
+                "Geburtsdatum": "DOB",
+                "Versichertennummer": "Insurance number",
+                "Befundzeit": "Time",
+                "Befund": "Findings",
+            },
+            "validation": {"optional_fields": ["PatientID", "Geburtsdatum", "Versichertennummer"]},
+            "routing": {"archive": True, "filename_template": "Arztbrief__{Nachname}__{Datum}"},
+        },
+        "Laborbefund": {
+            "extraction_fields": {
+                "Nachname": "Last name",
+                "Vorname": "First name",
+                "PatientID": "Patient ID",
+                "Geburtsdatum": "DOB",
+                "Versichertennummer": "Insurance number",
+            },
+            "routing": {"archive": True, "filename_template": "Laborbefund__{Nachname}"},
+        },
+    }
+
+    src_pdf = SAMPLE_ROOT / "recipes_pdf" / "Recipe__01_Black_Forest_Cake.pdf"
+    p1 = inbox_dir / "doc1.pdf"
+    p2 = inbox_dir / "doc2.pdf"
+    shutil.copy2(src_pdf, p1)
+    shutil.copy2(src_pdf, p2)
+
+    processor = DocumentProcessor(config)
+
+    # First doc creates incomplete folder (----__Mustermann__Erika) with rich patient metadata
+    with patch.object(
+        processor,
+        "extract_hybrid_voting",
+        return_value={
+            "Document": "Laborbefund",
+            "Nachname": "Mustermann",
+            "Vorname": "Erika",
+            "PatientID": "P-SAMPLE-1",
+            "Geburtsdatum": "12.04.1985",
+            "Versichertennummer": "Z987654321",
+            "page_results": [{"Document": "Laborbefund", "pages": [1]}],
+        },
+    ):
+        assert processor.process_and_route_file(str(p1)) is True
+
+    assert (cases_dir / "----__Mustermann__Erika").is_dir()
+
+    # Second doc completes folder name and adds Befundzeit + Befund
+    with patch.object(
+        processor,
+        "extract_hybrid_voting",
+        return_value={
+            "Document": "Arztbrief",
+            "Datum": "20-05-2026",
+            "Nachname": "Mustermann",
+            "Vorname": "Erika",
+            "Befundzeit": "09:15",
+            "Befund": "Sample End-to-End Befund ohne Auffälligkeiten.",
+            "page_results": [{"Document": "Arztbrief", "pages": [1]}],
+        },
+    ):
+        assert processor.process_and_route_file(str(p2)) is True
+
+    final_folder = cases_dir / "20-05-2026__Mustermann__Erika"
+    assert final_folder.is_dir()
+    assert not (cases_dir / "----__Mustermann__Erika").exists()
+    (final_folder / ".approved").write_text("approved", encoding="utf-8")
+
+    from core.case_metadata import load_case_metadata
+    from core.skills.engines.gdt_engine import GDTEngine
+    from core.state import DashboardState
+
+    meta = load_case_metadata(final_folder, allowed_roots=[cases_dir])
+    assert meta is not None
+    assert meta["fields"]["PatientID"] == "P-SAMPLE-1"
+    assert meta["fields"]["Geburtsdatum"] == "12.04.1985"
+    assert meta["fields"]["Versichertennummer"] == "Z987654321"
+    assert meta["fields"]["Befundzeit"] == "09:15"
+    assert list(cases_dir.rglob("*.meta")) == []
+
+    gdt_out = cases_dir.parent / "PVS_Transfer"
+    orig_cfg = DashboardState.config
+    DashboardState.config = config
+    try:
+        engine = GDTEngine(
+            {
+                "id": "pvs_gdt_sample",
+                "name": "PVS GDT Sample",
+                "type": "gdt",
+                "target_dir": str(gdt_out),
+                "document_types": {"Arztbrief": {"target_category": "Befund"}},
+            }
+        )
+        res = engine.execute(
+            SkillTask(id="t_sample_gdt", skill_id="pvs_gdt_sample", skill_name="PVS GDT Sample", skill_type="gdt", context={})
+        )
+        assert res.success is True
+        gdt_files = res.data["gdt_files"]
+        assert len(gdt_files) == 1
+        gdt_text = Path(gdt_files[0]).read_bytes().decode("cp437")
+        assert "3000P-SAMPLE-1" in gdt_text
+        assert "310312041985" in gdt_text
+        assert "3105Z987654321" in gdt_text
+        assert "6201091500" in gdt_text
+        assert "Auffälligkeiten" in gdt_text
+        assert list(cases_dir.rglob("*.meta")) == []
+    finally:
+        DashboardState.config = orig_cfg
 
 
 @pytest.mark.integration

@@ -19,6 +19,11 @@ try:
 except ImportError:
     fitz = None
 
+from core.case_metadata import (
+    CASE_META_FILENAME,
+    merge_case_metadata_files,
+    upsert_case_document,
+)
 from core.config import AppConfig
 from core.routing import render_filename, render_folder_name
 from core.utils import (
@@ -114,6 +119,54 @@ class FileService:
     def __init__(self, config: AppConfig):
         self.config = config
         self.can_split_pdf = fitz is not None
+
+    def _allowed_roots(self) -> list[str] | None:
+        target_base = getattr(self.config, "target_base_dir", "") or ""
+        return [target_base] if target_base else None
+
+    def _migrate_folder_contents(self, src_dir: str, dst_dir: str) -> None:
+        """Moves files from src_dir to dst_dir while merging `.case.json` and `.approved`."""
+        os.makedirs(dst_dir, exist_ok=True)
+        filename_map: dict[str, str] = {}
+        for item in os.listdir(src_dir):
+            if item == CASE_META_FILENAME:
+                continue
+            s_path = os.path.join(src_dir, item)
+            if item == ".approved":
+                dst_approved = os.path.join(dst_dir, ".approved")
+                if os.path.exists(dst_approved):
+                    os.remove(s_path)
+                else:
+                    safe_move(s_path, dst_approved)
+                continue
+            d_path = deduplicate_path(os.path.join(dst_dir, item))
+            safe_move(s_path, d_path)
+            filename_map[item] = os.path.basename(d_path)
+        if os.path.isfile(os.path.join(src_dir, CASE_META_FILENAME)):
+            merge_case_metadata_files(
+                src_dir,
+                dst_dir,
+                filename_map=filename_map,
+                allowed_roots=self._allowed_roots(),
+            )
+        try:
+            os.rmdir(src_dir)
+        except OSError as rm_err:
+            logger.debug("Could not remove empty case folder %s: %s", src_dir, rm_err)
+
+    def _persist_case_doc_safe(
+        self, target_dir: str, filename: str, doc_type: str, extracted: dict[str, Any] | None
+    ) -> None:
+        """Non-fatally persists routed document metadata into `<target_dir>/.case.json`."""
+        if not extracted:
+            return
+        try:
+            if not upsert_case_document(
+                target_dir, filename, doc_type, extracted, allowed_roots=self._allowed_roots()
+            ):
+                logger.warning("[FileService] Could not persist .case.json for '%s'.", filename)
+        except Exception as e:
+            logger.warning("[FileService] Error persisting .case.json for '%s': %s", filename, e)
 
     def find_all_matching_folders_by_keywords(
         self, base_dir: str, keywords: list[str]
@@ -241,15 +294,7 @@ class FileService:
                 if not renamed:
                     # Target directory already exists or direct rename failed -> migrate files safely
                     try:
-                        os.makedirs(target_dir, exist_ok=True)
-                        for item in os.listdir(existing_folder):
-                            s_path = os.path.join(existing_folder, item)
-                            d_path = deduplicate_path(os.path.join(target_dir, item))
-                            safe_move(s_path, d_path)
-                        try:
-                            os.rmdir(existing_folder)
-                        except OSError as rm_err:
-                            logger.debug("Could not remove empty case folder %s: %s", existing_folder, rm_err)
+                        self._migrate_folder_contents(existing_folder, target_dir)
                         logger.info("[+] Migrated contents of incomplete case folder.")
                         logger.debug(
                             "[+] Migrated contents of case folder: '%s' -> '%s'",
@@ -283,14 +328,7 @@ class FileService:
                             orphan_name,
                             os.path.basename(active_target),
                         )
-                        for item in os.listdir(orphan):
-                            s_p = os.path.join(orphan, item)
-                            d_p = deduplicate_path(os.path.join(active_target, item))
-                            safe_move(s_p, d_p)
-                        try:
-                            os.rmdir(orphan)
-                        except OSError as rm_err:
-                            logger.debug("Could not remove emptied orphan folder %s: %s", orphan, rm_err)
+                        self._migrate_folder_contents(orphan, active_target)
                     except Exception as e:
                         logger.warning("[!] Consolidation of orphan folder failed: %s", e)
 
@@ -535,6 +573,7 @@ class FileService:
         logger.info(f"[*] Splitting batch PDF '{filename}' into {len(page_results)} separate files...")
         optional_fields = optional_fields or set()
         saved_files: list[str] = []
+        routed_entries: list[tuple[str, str, str, dict[str, Any]]] = []
 
         try:
             with fitz.open(filepath) as doc:  # type: ignore[assignment]
@@ -612,6 +651,7 @@ class FileService:
                         target_filepath = deduplicate_path(os.path.join(target_dir, target_filename))
                         new_doc.save(target_filepath, garbage=4, deflate=True, clean=True)
                         saved_files.append(target_filepath)
+                        routed_entries.append((target_dir, os.path.basename(target_filepath), g_type, part_extracted))
 
                     logger.info(f"[+] Partial PDF (pages {g_pages}) saved successfully.")
                     logger.debug("[+] Partial PDF '%s' (pages %s) saved successfully.", target_filepath, g_pages)
@@ -638,7 +678,6 @@ class FileService:
                     return False
             else:
                 remove_source_with_meta(filepath)
-            return True
         except Exception as e:
             logger.error(f"[!] Error reading or splitting '{filepath}': {e}")
             for sf in saved_files:
@@ -650,12 +689,20 @@ class FileService:
             self.mark_for_review(filepath, reason=f"PDF splitting error: {e}", extracted=extracted_base)
             return False
 
+        # Persist case metadata strictly outside the rollback try block so a sidecar error
+        # can never delete already-committed split PDFs.
+        for r_dir, r_name, r_type, r_data in routed_entries:
+            self._persist_case_doc_safe(r_dir, r_name, r_type, r_data)
+        return True
+
     def save_filtered_pdf(
         self,
         src_path: str,
         dst_path: str,
         kept_pages: list[int],
         keep_source: bool = False,
+        extracted: dict[str, Any] | None = None,
+        doc_type: str = "UNKNOWN",
     ) -> str | None:
         """Saves a PDF without empty pages. Returns target_filepath on success, None on failure."""
         if not self.can_split_pdf:
@@ -688,7 +735,7 @@ class FileService:
                     new_doc.save(target_filepath, garbage=4, deflate=True, clean=True)
 
             if keep_source:
-                marked = self.mark_as_processed(src_path, routed_paths=[target_filepath])
+                marked = self.mark_as_processed(src_path, extracted=extracted, routed_paths=[target_filepath])
                 if not marked:
                     logger.error(
                         "[!] Failed to mark source file '%s' as processed after saving filtered PDF. Cleaning up output to prevent duplicate processing.",
@@ -713,8 +760,6 @@ class FileService:
                     except OSError:
                         pass
                     return None
-
-            return target_filepath
         except Exception as e:
             logger.error(f"[!] Error saving filtered PDF for '{src_path}': {e}")
             try:
@@ -723,3 +768,11 @@ class FileService:
             except OSError:
                 pass
             return None
+
+        self._persist_case_doc_safe(
+            os.path.dirname(target_filepath),
+            os.path.basename(target_filepath),
+            doc_type,
+            extracted,
+        )
+        return target_filepath

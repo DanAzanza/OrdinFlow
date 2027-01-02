@@ -13,7 +13,8 @@ import time
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from core.skills.case_router import filter_matching_files, mark_file_skill_executed
+from core.case_metadata import build_export_context
+from core.skills.case_router import collect_case_fields, filter_matching_files, mark_file_skill_executed
 from core.skills.condition_evaluator import evaluate_condition
 from core.skills.models import TaskProgress
 from core.utils import is_within_allowed_roots, sanitize_safe_path
@@ -22,6 +23,30 @@ logger = logging.getLogger(__name__)
 
 MAX_LOOP_ITERATIONS = 50
 MAX_BRANCH_DEPTH = 5
+_LOOP_INTERNAL_KEYS: frozenset[str] = frozenset(
+    {
+        "document_fullpath",
+        "document_filename",
+        "document_name",
+        "document_type",
+        "category",
+        "doc_index",
+        "total_docs",
+    }
+)
+
+
+def _propagate_doc_mutations(
+    pre_step_ctx: Mapping[str, Any],
+    doc_ctx: Mapping[str, Any],
+    outer_context: dict[str, Any],
+) -> None:
+    """Propagates only runtime-added/modified variables back to outer context, preventing doc leakage."""
+    for k, v in doc_ctx.items():
+        if k in _LOOP_INTERNAL_KEYS:
+            continue
+        if k not in pre_step_ctx or pre_step_ctx[k] != v:
+            outer_context[k] = v
 
 
 def has_for_each_document(skill_def: Mapping[str, Any]) -> bool:
@@ -64,6 +89,7 @@ def execute_for_each_document(
     dry_run: bool = False,
     reporter: Callable[[TaskProgress], None] | None = None,
     wait_for_queue_fn: Callable[..., bool] | None = None,
+    explicit_context: Mapping[str, Any] | None = None,
 ) -> bool:
     """Executes child actions for all unexecuted matching documents in the case folder."""
     if depth >= MAX_BRANCH_DEPTH:
@@ -108,6 +134,7 @@ def execute_for_each_document(
         return True
 
     on_item_error = str(step.get("on_item_error") or step.get("on_error") or "ABORT").upper()
+    case_fields = collect_case_fields(folder_path, matching)
     total_docs = len(unexecuted_docs)
     all_success = True
 
@@ -118,7 +145,13 @@ def execute_for_each_document(
             logger.info("[LoopRunner] Execution paused/stopped by queue.")
             return False
 
-        doc_ctx = dict(context)
+        doc_fields = doc.get("fields") if isinstance(doc.get("fields"), dict) else doc.get("meta", {})
+        doc_ctx = build_export_context(
+            context,
+            case_fields=case_fields,
+            doc_fields=doc_fields,
+            explicit_context=explicit_context,
+        )
         doc_ctx["document_fullpath"] = doc["fullpath"]
         doc_ctx["document_filename"] = doc["filename"]
         doc_ctx["document_name"] = os.path.splitext(doc["filename"])[0]
@@ -127,29 +160,14 @@ def execute_for_each_document(
         doc_ctx["doc_index"] = idx
         doc_ctx["total_docs"] = total_docs
 
-        # File-level sidecar metadata takes precedence over base folder metadata
-        for k, v in doc.get("meta", {}).items():
-            clean_k = str(k).strip("{} ")
-            if clean_k:
-                doc_ctx[clean_k] = v
-
         if reporter:
             msg = f"Document {idx}/{total_docs}: {doc['filename']}"
             pct = int((idx / total_docs) * 100)
             reporter(TaskProgress(current=idx, total=total_docs, percent=pct, message=msg))
 
+        pre_step_ctx = dict(doc_ctx)
         doc_success = sub_executor_fn(loop_actions, doc_ctx, depth + 1)
-
-        for k, v in doc_ctx.items():
-            if k not in (
-                "document_fullpath",
-                "document_filename",
-                "document_name",
-                "document_type",
-                "doc_index",
-                "total_docs",
-            ):
-                context[k] = v
+        _propagate_doc_mutations(pre_step_ctx, doc_ctx, context)
 
         if doc_success:
             if not dry_run:
@@ -163,17 +181,9 @@ def execute_for_each_document(
             elif on_item_error == "RETRY":
                 # Retry once
                 time.sleep(1.0)
+                retry_pre_ctx = dict(doc_ctx)
                 retry_ok = sub_executor_fn(loop_actions, doc_ctx, depth + 1)
-                for k, v in doc_ctx.items():
-                    if k not in (
-                        "document_fullpath",
-                        "document_filename",
-                        "document_name",
-                        "document_type",
-                        "doc_index",
-                        "total_docs",
-                    ):
-                        context[k] = v
+                _propagate_doc_mutations(retry_pre_ctx, doc_ctx, context)
                 if retry_ok:
                     if not dry_run:
                         mark_file_skill_executed(doc["fullpath"], skill_id)

@@ -9,6 +9,11 @@ import urllib.parse
 
 from flask import Blueprint, jsonify, request, send_file
 
+from core.case_metadata import (
+    extract_fields_from_legacy_meta,
+    merge_fields,
+    upsert_case_document,
+)
 from core.utils import is_missing_value, safe_copy, safe_join_path, safe_move, send_to_trash
 from routes.api.document_helpers import (
     _MIME_MAP,
@@ -198,13 +203,21 @@ def api_inbox_assign(filename: str):
                 return jsonify({"error": "File is currently being processed"}), 409
 
     keep_source = bool(getattr(DashboardState.config, "keep_inbox_files", False))
+    prior_meta = load_meta_sidecar(src_path)
+    prior_fields = extract_fields_from_legacy_meta(prior_meta)
+    merged_fields = merge_fields(prior_fields, data)
+    allowed_roots = [DashboardState.config.target_base_dir]
+
     if keep_source:
         try:
             safe_copy(src_path, target_path)
             if DashboardState.processor:
                 DashboardState.processor.file_service.mark_as_processed(
-                    src_path, extracted=data, routed_paths=[target_path]
+                    src_path, extracted=merged_fields, routed_paths=[target_path]
                 )
+            upsert_case_document(
+                target_dir, target_filename, doc_type, merged_fields, allowed_roots=allowed_roots
+            )
             logger.info("[Dashboard] Manual assignment completed (retained=True, doc_type=%s)", doc_type)
             logger.debug(
                 "[Dashboard] Manual assignment (retained): %s → %s/%s",
@@ -217,9 +230,12 @@ def api_inbox_assign(filename: str):
             logger.error("[Dashboard] Manual assignment copy error: %s", e, exc_info=True)
             return jsonify({"error": "Failed to assign file"}), 500
     else:
-        _remove_meta_sidecar(src_path)
         try:
             safe_move(src_path, target_path)
+            _remove_meta_sidecar(src_path)
+            upsert_case_document(
+                target_dir, target_filename, doc_type, merged_fields, allowed_roots=allowed_roots
+            )
             logger.info("[Dashboard] Manual assignment completed (retained=False, doc_type=%s)", doc_type)
             logger.debug(
                 "[Dashboard] Manual assignment: %s → %s/%s",
@@ -248,6 +264,8 @@ def api_inbox_auto_assign(filename: str):
     base_name = os.path.splitext(os.path.basename(filename))[0]
     parts = base_name.split(delimiter)
 
+    prior_meta = load_meta_sidecar(src_path)
+    prior_fields = extract_fields_from_legacy_meta(prior_meta)
     data: dict = {}
     doc_type = "Document"
 
@@ -259,6 +277,8 @@ def api_inbox_auto_assign(filename: str):
         for i, field_name in enumerate(field_order):
             if i + 1 < len(parts):
                 data[field_name] = parts[i + 1].strip()
+        data = merge_fields(prior_fields, data)
+        data["Document"] = doc_type
     else:
         # Fallback to .meta sidecar file metadata if available
         meta_path = src_path + ".meta"
@@ -268,7 +288,7 @@ def api_inbox_auto_assign(filename: str):
                     meta_data = json.load(mf)
                 extracted_data = meta_data.get("extracted", {}) or {}
                 if isinstance(extracted_data, dict):
-                    data = extracted_data
+                    data = dict(extracted_data)
                     if "Document" in data:
                         doc_type = str(data["Document"]).strip()
             except (OSError, UnicodeError, json.JSONDecodeError, ValueError, TypeError):
@@ -296,6 +316,8 @@ def api_inbox_auto_assign(filename: str):
 
         if not data or not has_valid_field:
             return jsonify({"error": "Filename or metadata does not contain sufficient data for auto-assign"}), 400
+        data = merge_fields(prior_fields, data)
+        data["Document"] = doc_type
 
     target_folder = _render_target_folder(data, doc_type)
     target_dir = safe_join_path(DashboardState.config.target_base_dir, target_folder)
@@ -313,6 +335,7 @@ def api_inbox_auto_assign(filename: str):
                 return jsonify({"error": "File is currently being processed"}), 409
 
     keep_source = bool(getattr(DashboardState.config, "keep_inbox_files", False))
+    allowed_roots = [DashboardState.config.target_base_dir]
     if keep_source:
         try:
             safe_copy(src_path, target_path)
@@ -320,6 +343,9 @@ def api_inbox_auto_assign(filename: str):
                 DashboardState.processor.file_service.mark_as_processed(
                     src_path, extracted=data, routed_paths=[target_path]
                 )
+            upsert_case_document(
+                target_dir, target_filename, doc_type, data, allowed_roots=allowed_roots
+            )
             logger.info("[Dashboard] Auto-assign completed (retained=True, doc_type=%s)", doc_type)
             logger.debug("[Dashboard] Auto-assign (retained): %s → %s", filename, target_filename)
             return jsonify({"status": "ok"})
@@ -327,9 +353,12 @@ def api_inbox_auto_assign(filename: str):
             logger.error("[Dashboard] Auto-assign copy error: %s", e, exc_info=True)
             return jsonify({"error": "Failed to auto-assign file"}), 500
     else:
-        _remove_meta_sidecar(src_path)
         try:
             safe_move(src_path, target_path)
+            _remove_meta_sidecar(src_path)
+            upsert_case_document(
+                target_dir, target_filename, doc_type, data, allowed_roots=allowed_roots
+            )
             logger.info("[Dashboard] Auto-assign completed (retained=False, doc_type=%s)", doc_type)
             logger.debug("[Dashboard] Auto-assign: %s → %s", filename, target_filename)
             return jsonify({"status": "ok"})

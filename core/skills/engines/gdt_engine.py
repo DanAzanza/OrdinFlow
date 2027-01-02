@@ -17,9 +17,18 @@ from typing import Any
 import unicodedata
 import uuid
 
+from core.case_metadata import build_export_context
 from core.skills.base import BaseSkill
+from core.skills.case_router import (
+    collect_case_fields,
+    extract_all_skill_document_types,
+    extract_folder_metadata,
+    filter_matching_files,
+    find_pending_cases as _find_pending_cases_fn,
+    mark_file_skill_executed,
+)
 from core.skills.models import SkillTask, SkillType, TaskProgress, TaskResult
-from core.utils import is_within_allowed_roots, sanitize_safe_path
+from core.utils import is_within_allowed_roots, safe_join_path, sanitize_safe_path
 
 logger = logging.getLogger(__name__)
 
@@ -416,22 +425,143 @@ class GDTEngine(BaseSkill):
         self.filename_prefix = str(definition.get("filename_prefix") or "ORDINFLOW").strip()
         self.write_semaphore = bool(definition.get("write_semaphore", False))
 
+    def get_target_document_types(self) -> list[str]:
+        """Returns all document types targeted by this GDT skill."""
+        return extract_all_skill_document_types(self.definition)
+
+    def _get_folder_config(self) -> tuple[Any, str]:
+        from core.state import DashboardState
+
+        if DashboardState.config:
+            return DashboardState.config.folder_structure, DashboardState.config.folder_delimiter or "__"
+        return None, "__"
+
+    def find_pending_cases(self, target_base_dir: str) -> list[dict[str, Any]]:
+        """Finds all approved case folders with unprocessed documents matching this GDT skill."""
+        if not self.enabled:
+            return []
+        folder_struct, delimiter = self._get_folder_config()
+        allowed_types = self.get_target_document_types()
+        return _find_pending_cases_fn(
+            target_base_dir, self.id, allowed_types, folder_structure=folder_struct, delimiter=delimiter
+        )
+
+    def execute_skill_for_folder(
+        self,
+        folder_path: str,
+        context: dict[str, Any] | None = None,
+        reporter: Any = None,
+    ) -> tuple[bool, list[str], str | None]:
+        """Exports all unexecuted matching documents in a case folder using merged `.case.json` context."""
+        folder_struct, delimiter = self._get_folder_config()
+        all_matching = filter_matching_files(folder_path, self.get_target_document_types(), delimiter=delimiter)
+        matching_files = [f for f in all_matching if self.id not in f.get("executed_skills", [])]
+        if not matching_files:
+            return True, [], None
+
+        folder_meta = extract_folder_metadata(folder_path, folder_structure=folder_struct, delimiter=delimiter)
+        case_fields = collect_case_fields(folder_path, all_matching)
+        created_files: list[str] = []
+
+        for idx, doc in enumerate(matching_files, start=1):
+            if not self.wait_for_queue(reporter, "GDT export paused..."):
+                return False, created_files, "Execution stopped by queue."
+            doc_ctx = build_export_context(
+                folder_meta,
+                case_fields=case_fields,
+                doc_fields=doc.get("fields"),
+                explicit_context=context,
+            )
+            doc_ctx["document_fullpath"] = doc["fullpath"]
+            doc_ctx["PDFPath"] = doc["fullpath"]
+            doc_ctx["document_type"] = doc["document_type"]
+            doc_ctx["filename"] = doc["filename"]
+            if reporter:
+                reporter(
+                    TaskProgress(
+                        current=idx,
+                        total=len(matching_files),
+                        percent=round((idx / len(matching_files)) * 100.0, 1),
+                        message=f"Exporting GDT {idx}/{len(matching_files)}: {doc['filename']}",
+                    )
+                )
+            try:
+                out_file = export_case_to_gdt(
+                    data=doc_ctx,
+                    target_dir=self.target_dir,
+                    codepage=self.codepage,
+                    sender_id=self.sender_id,
+                    receiver_id=self.receiver_id,
+                    filename_prefix=self.filename_prefix,
+                    write_semaphore=self.write_semaphore,
+                )
+                created_files.append(out_file)
+                mark_file_skill_executed(doc["fullpath"], self.id)
+            except Exception as e:
+                logger.error("[GDTEngine] Export failed for '%s': %s", doc["filename"], e, exc_info=True)
+                return False, created_files, str(e)
+
+        return True, created_files, None
+
     def execute(
         self,
         task: SkillTask,
         reporter: Any = None,
     ) -> TaskResult:
-        """Executes GDT export for the given task context or file metadata."""
+        """Executes GDT export in folder-targeted, batch, or direct payload mode."""
         if not self.target_dir:
             err_msg = "GDT Engine configuration missing 'target_dir'."
             logger.error("[GDTEngine] %s", err_msg)
-            return TaskResult(
-                success=False,
-                error=err_msg,
-            )
+            return TaskResult(success=False, error=err_msg)
+
+        from core.state import DashboardState
 
         context_data = dict(task.context or {})
+        folder_name = context_data.get("folder_name")
+        folder_path = context_data.get("folder_path")
+        target_base = DashboardState.config.target_base_dir if DashboardState.config else "./Cases"
 
+        # 1. Folder-targeted mode
+        if folder_path or folder_name:
+            if folder_path:
+                is_safe, clean_fp = sanitize_safe_path(str(folder_path))
+                if not is_safe or not clean_fp or not is_within_allowed_roots(clean_fp):
+                    return TaskResult(success=False, error=f"Invalid or unauthorized folder path: {folder_path!r}")
+                resolved_folder = str(Path(clean_fp).resolve())
+            else:
+                joined = safe_join_path(target_base, str(folder_name))
+                if not joined or not is_within_allowed_roots(joined):
+                    return TaskResult(success=False, error=f"Invalid or unauthorized folder name: {folder_name!r}")
+                resolved_folder = joined
+
+            ok, gdt_files, err = self.execute_skill_for_folder(resolved_folder, context_data, reporter)
+            return TaskResult(
+                success=ok,
+                error=err,
+                data={"folder_path": resolved_folder, "gdt_files": gdt_files, "count": len(gdt_files)},
+            )
+
+        # 2. Batch mode (empty context)
+        if not context_data:
+            pending = self.find_pending_cases(target_base)
+            if not pending:
+                if reporter:
+                    reporter(TaskProgress(current=0, total=0, message="No pending cases for GDT export.", percent=100.0))
+                return TaskResult(success=True, data={"pending_count": 0, "gdt_files": []})
+
+            all_files: list[str] = []
+            for case in pending:
+                ok, gdt_files, err = self.execute_skill_for_folder(case["folder_path"], {}, reporter)
+                all_files.extend(gdt_files)
+                if not ok:
+                    return TaskResult(
+                        success=False,
+                        error=err or f"GDT export failed for case: {case['folder_name']}",
+                        data={"gdt_files": all_files, "total_cases": len(pending)},
+                    )
+            return TaskResult(success=True, data={"gdt_files": all_files, "total_cases": len(pending)})
+
+        # 3. Direct single-payload mode (preserves direct context execution)
         try:
             if reporter:
                 reporter(TaskProgress(message=f"Exporting case to GDT in {self.target_dir}..."))
